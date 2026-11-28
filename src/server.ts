@@ -1,0 +1,370 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import type { SessionBridgeManager } from './bridge-manager.js';
+
+const SandboxEnum = z.enum(['read-only', 'workspace-write', 'danger-full-access']);
+const TransportEnum = z.enum(['auto', 'queue', 'exec_resume']);
+const WatchStatusEnum = z.enum(['watching', 'completed', 'aborted', 'timeout', 'cancelled', 'error']);
+
+const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时支持「单会话精简协作」与「多分支 1:1:1 真并发编排」）：
+
+一、单会话协作（最省事）：
+1. 收到用户给的 Codex Thread UUID 后，调用 codex_bind(thread_id) 绑定默认会话，后续派单可省去 thread_id。
+2. 每次派发清晰子任务调用 codex_ask，并在指令末尾要求 Codex 总结改动文件、验证结果与风险点。
+3. 长任务续航：若 codex_ask / codex_wait_reply 返回 status="watching"，代表后台原生 fs.watch 仍在运行，直接用返回的 watch_id 再次调用 codex_wait_reply 接力续等，严禁自行轮询或 sleep。
+
+二、多分支并发编排（无需降级到外部命令行）：
+1. 如需为独立 git worktree 建干净新会话，直接调用 codex_create_session(cwd=<worktree>, project_cwd=<Desktop项目根，可省略自动反查>, name="DEV: <分支名>") 创建持久化 thread_id（默认通过官方 app-server 以 source=vscode 创建，自动归入 Desktop 对应项目分组并授权独立 worktree 可写，同时自动标记走 exec_resume 独立进程并发驱动）。
+2. 多路扇出时每次显式传入各自的 thread_id 与 cwd 调用 codex_queue_send（已绑定 defaultThreadId 不会被覆盖），立刻取回各路 watch_id；若对桌面已有会话使用 transport="auto"，遇到 --resume 唤醒失败告警也会自动切到 exec_resume，绝不静默假成功。
+3. 多路扇入时使用 codex_watch_list 一眼盘点全部并发任务状态，并用 codex_wait_reply(watch_id) 接力回收结果与独立验收。`;
+
+/**
+ * 统一格式化 MCP 文本返回载荷
+ */
+function jsonTextResult(payload: unknown, isError = false) {
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+/**
+ * 构建并注册基于 codex queue + codex exec resume + 原生 fs.watch 的全量 MCP Tools
+ */
+export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
+  const server = new McpServer(
+    {
+      name: 'codex-dispatch-mcp',
+      version: '0.6.1',
+    },
+    {
+      instructions: SERVER_INSTRUCTIONS,
+    },
+  );
+
+  server.registerTool(
+    'codex_create_session',
+    {
+      title: '创建 Codex Desktop 可见的持久化会话',
+      description:
+        '在指定工作目录（如独立 git worktree）创建全新的持久化 Codex 会话并返回 thread_id、rolloutFile 与桌面可见性提示。传入 project_cwd（或开启默认 auto_detect_project_cwd 通过 git worktree 自动反查 Desktop 已注册项目根）时，会话会直接归入该 Desktop 项目分组并自动为 cwd 授权可写，兼顾桌面直接围观与多分支物理隔离。',
+      inputSchema: {
+        cwd: z.string().min(1).describe('实际施工的工作目录（如独立 git worktree 路径）'),
+        project_cwd: z
+          .string()
+          .optional()
+          .describe('可选：Codex Desktop 左侧已添加的项目根目录；不传时默认自动通过 git worktree 主仓库反查匹配'),
+        auto_detect_project_cwd: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('未传 project_cwd 时是否自动从 git worktree 反查 Desktop 项目根（默认 true）'),
+        writable_roots: z.array(z.string()).optional().describe('可选：额外授权可写的目录路径列表'),
+        name: z
+          .string()
+          .optional()
+          .describe('可选会话标题（推荐传分支/任务名，如 "DEV: dev_opt_ops_hygiene"），将直接显示在 Codex Desktop 侧边栏'),
+        desktop_visible: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('是否通过官方 app-server 以 source=vscode 创建使其在 Codex Desktop 可见（默认 true）'),
+        init_prompt: z.string().optional().describe('可选初始化提示词（默认发送简短握手消息）'),
+        sandbox: SandboxEnum.optional().describe('沙箱权限策略：read-only / workspace-write / danger-full-access'),
+        model: z.string().optional().describe('可选指定模型名称'),
+        profile: z.string().optional().describe('可选 Codex 配置 profile（仅 desktop_visible=false 时生效）'),
+        skip_git_repo_check: z.boolean().optional().describe('非 Git 目录时是否跳过检查'),
+        config_overrides: z.array(z.string()).optional().describe('可选 -c key=value 配置覆盖项'),
+        timeout_sec: z.number().int().positive().max(600).optional().describe('初始化握手超时秒数（默认 90 秒）'),
+        bind: z.boolean().optional().default(false).describe('是否顺便绑定为默认会话（多并发场景请保持 false）'),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await manager.createSession({
+          cwd: args.cwd,
+          projectCwd: args.project_cwd,
+          autoDetectProjectCwd: args.auto_detect_project_cwd,
+          writableRoots: args.writable_roots,
+          name: args.name,
+          desktopVisible: args.desktop_visible,
+          initPrompt: args.init_prompt,
+          sandbox: args.sandbox,
+          model: args.model,
+          profile: args.profile,
+          skipGitRepoCheck: args.skip_git_repo_check,
+          configOverrides: args.config_overrides,
+          timeoutSec: args.timeout_sec,
+          bind: args.bind,
+        });
+        return jsonTextResult(result);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_bind',
+    {
+      title: '绑定或清除默认 Codex 会话',
+      description:
+        '绑定、查看或清除当前默认的 Codex 会话 Thread ID。绑定后单会话调用可省略 thread_id；多路并发时显式传入其他 thread_id 不会覆盖已绑定的默认会话。',
+      inputSchema: {
+        thread_id: z.string().optional().describe('要绑定的 Codex 会话 Thread ID（UUID）；不传则查询当前绑定状态'),
+        clear: z.boolean().optional().default(false).describe('设为 true 时清除当前默认绑定'),
+      },
+    },
+    async (args) => {
+      try {
+        const result = manager.bindSession(args.thread_id, { clear: args.clear });
+        return jsonTextResult(result);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_sessions',
+    {
+      title: '列出本机 Codex 会话',
+      description:
+        '直接扫描本地 $CODEX_HOME/sessions 目录下的 rollout JSONL 文件（不读写 SQLite），按最近活跃时间列出已有 Codex 会话的 thread_id、工作目录 cwd 与最新分片路径。',
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional().default(20).describe('返回的最大会话条数'),
+        thread_id_prefix: z.string().optional().describe('可选按 Thread ID 前缀筛选'),
+      },
+    },
+    async (args) => {
+      try {
+        const result = manager.listSessions({
+          limit: args.limit,
+          threadIdPrefix: args.thread_id_prefix,
+        });
+        return jsonTextResult(result);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_ask',
+    {
+      title: '向 Codex 会话派单并等待回传',
+      description:
+        '向目标 Codex 会话派单并通过原生 fs.watch 零轮询监听 rollout JSONL。支持 auto（自动探测 daemon 并在唤醒失败时无感切到 exec_resume）/ queue / exec_resume 三种通道；长任务超过 wait_window_sec 会返回 status="watching" + watch_id 供接力续等。',
+      inputSchema: {
+        thread_id: z.string().optional().describe('目标 Codex 会话 Thread ID（已用 codex_bind 绑定后可省略）'),
+        message: z.string().min(1).describe('要投递给该会话的指令或问题'),
+        transport: TransportEnum.optional().describe('传输策略：auto（默认）/ queue / exec_resume'),
+        strict_resume: z
+          .boolean()
+          .optional()
+          .describe('走 queue 时若出现 --resume 唤醒失败告警，是否直接报错拦截（默认 false）'),
+        fallback_on_resume_warning: z
+          .boolean()
+          .optional()
+          .describe('transport=auto 且检测到 --resume 告警时是否自动切为 exec_resume（默认 true）'),
+        resume: z.boolean().optional().describe('走 queue 时是否附带 --resume（默认 true）'),
+        cwd: z.string().optional().describe('目标工作目录（未传时自动沿用该会话记录的 cwd）'),
+        writable_roots: z.array(z.string()).optional().describe('可选：额外授权可写的目录路径列表'),
+        model: z.string().optional().describe('可选指定模型名称'),
+        profile: z.string().optional().describe('可选 Codex 配置 profile'),
+        skip_git_repo_check: z.boolean().optional().describe('非 Git 目录时是否跳过检查'),
+        config_overrides: z.array(z.string()).optional().describe('可选 -c key=value 配置覆盖项'),
+        remote: z.string().optional().describe('可选远端 app server 地址'),
+        remote_auth_token_env: z.string().optional().describe('可选远端鉴权 token 环境变量名'),
+        timeout_sec: z.number().int().positive().max(7200).optional().describe('后台原生文件监听总超时秒数（默认 900）'),
+        wait_window_sec: z
+          .number()
+          .int()
+          .min(0)
+          .max(300)
+          .optional()
+          .describe('本次调用阻塞等待窗口（秒，默认 45 秒；0 表示直等到任务结束或总超时）'),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await manager.ask({
+          threadId: args.thread_id,
+          message: args.message,
+          transport: args.transport,
+          strictResume: args.strict_resume,
+          fallbackOnResumeWarning: args.fallback_on_resume_warning,
+          resume: args.resume,
+          cwd: args.cwd,
+          writableRoots: args.writable_roots,
+          model: args.model,
+          profile: args.profile,
+          skipGitRepoCheck: args.skip_git_repo_check,
+          configOverrides: args.config_overrides,
+          remote: args.remote,
+          remoteAuthTokenEnv: args.remote_auth_token_env,
+          timeoutSec: args.timeout_sec,
+          waitWindowSec: args.wait_window_sec,
+        });
+        // 注意：status === 'watching' 表示长任务在后台继续监听，绝不能标为 isError
+        const isError = result.status === 'error' || result.status === 'timeout';
+        return jsonTextResult(result, isError);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_queue_send',
+    {
+      title: '异步向 Codex 会话投递指令（适合并发扇出）',
+      description:
+        '先记录目标 rollout JSONL 当前偏移并挂起原生 fs.watch，再通过 queue 或 exec_resume 驱动目标会话执行并立即返回 watch_id。多路并发时请显式传入各自的 thread_id 与 cwd（不会覆盖已绑定的 defaultThreadId）。',
+      inputSchema: {
+        thread_id: z.string().optional().describe('目标 Codex 会话 Thread ID（并发场景请显式传参）'),
+        message: z.string().min(1).describe('要投递给该会话的指令或问题'),
+        transport: TransportEnum.optional().describe('传输策略：auto（默认）/ queue / exec_resume'),
+        strict_resume: z.boolean().optional().describe('走 queue 时若 --resume 告警是否直接报错拦截'),
+        fallback_on_resume_warning: z
+          .boolean()
+          .optional()
+          .describe('transport=auto 且检测到 --resume 告警时是否自动切为 exec_resume（默认 true）'),
+        resume: z.boolean().optional().describe('走 queue 时是否附带 --resume（默认 true）'),
+        cwd: z.string().optional().describe('目标工作目录（未传时自动沿用该会话记录的 cwd）'),
+        writable_roots: z.array(z.string()).optional().describe('可选：额外授权可写的目录路径列表'),
+        model: z.string().optional().describe('可选指定模型名称'),
+        profile: z.string().optional().describe('可选 Codex 配置 profile'),
+        skip_git_repo_check: z.boolean().optional().describe('非 Git 目录时是否跳过检查'),
+        config_overrides: z.array(z.string()).optional().describe('可选 -c key=value 配置覆盖项'),
+        remote: z.string().optional().describe('可选远端 app server 地址'),
+        remote_auth_token_env: z.string().optional().describe('可选远端鉴权 token 环境变量名'),
+        timeout_sec: z.number().int().positive().max(7200).optional().describe('后台文件监听总超时秒数'),
+      },
+    },
+    async (args) => {
+      try {
+        const output = await manager.sendAndWatch({
+          threadId: args.thread_id,
+          message: args.message,
+          transport: args.transport,
+          strictResume: args.strict_resume,
+          fallbackOnResumeWarning: args.fallback_on_resume_warning,
+          resume: args.resume,
+          cwd: args.cwd,
+          writableRoots: args.writable_roots,
+          model: args.model,
+          profile: args.profile,
+          skipGitRepoCheck: args.skip_git_repo_check,
+          configOverrides: args.config_overrides,
+          remote: args.remote,
+          remoteAuthTokenEnv: args.remote_auth_token_env,
+          timeoutSec: args.timeout_sec,
+        });
+        return jsonTextResult(output);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_wait_reply',
+    {
+      title: '等待 rollout 原生事件回传结果',
+      description:
+        '等待指定 watch_id（或当前绑定的 thread_id）通过原生 fs.watch 捕获到 rollout JSONL 的 task_complete / turn_aborted 事件并返回完整回复内容（零轮询、零 sleep）。若超过单次等待窗口会返回 status="watching"，可继续用同一 watch_id 接力调用。',
+      inputSchema: {
+        watch_id: z.string().optional().describe('codex_queue_send 或 codex_ask 返回的 watch_id'),
+        thread_id: z.string().optional().describe('未传 watch_id 时，可传入 thread_id（或使用已绑定的默认会话）直接监听当前回合'),
+        from_offset: z.number().int().nonnegative().optional().describe('按 thread_id 监听时的起始字节偏移'),
+        timeout_sec: z.number().int().positive().max(7200).optional().describe('后台监听总超时秒数'),
+        wait_window_sec: z.number().int().min(0).max(300).optional().describe('本次调用阻塞等待窗口（秒，默认 45 秒；0 表示直等到结束）'),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await manager.waitReply({
+          watchId: args.watch_id,
+          threadId: args.thread_id,
+          fromOffset: args.from_offset,
+          timeoutSec: args.timeout_sec,
+          waitWindowSec: args.wait_window_sec,
+        });
+        const isError = result.status === 'error' || result.status === 'timeout';
+        return jsonTextResult(result, isError);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_watch_list',
+    {
+      title: '列出所有并发监听任务状态',
+      description: '查看当前 MCP 实例中所有活跃与历史监听任务（watch_id、thread_id、cwd、传输通道、状态、事件数），用于多路并发总控盘点。',
+      inputSchema: {
+        status: WatchStatusEnum.optional().describe('可选按状态筛选：watching / completed / aborted / timeout / cancelled / error'),
+        limit: z.number().int().min(1).max(200).optional().default(30).describe('返回的最大任务条数'),
+      },
+    },
+    async (args) => {
+      try {
+        const list = manager.listWatches({
+          status: args.status,
+          limit: args.limit,
+        });
+        return jsonTextResult(list);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_watch_status',
+    {
+      title: '查询文件监听状态与实时进度',
+      description: '查询指定 watch_id 的当前状态、传输通道、已捕获的 rollout 事件摘要与 token 用量。',
+      inputSchema: {
+        watch_id: z.string().min(1).describe('codex_queue_send 或 codex_ask 返回的 watch_id'),
+        tail_events: z.number().int().min(0).max(30).optional().default(10).describe('返回的最近事件条数'),
+      },
+    },
+    async (args) => {
+      try {
+        const view = manager.getWatchStatus(args.watch_id, args.tail_events);
+        return jsonTextResult(view);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_watch_cancel',
+    {
+      title: '取消文件监听与子进程',
+      description: '取消指定 watch_id 的原生文件监听并释放系统句柄（若使用 exec_resume 驱动则会同时清理子进程树），不影响保留原 Codex 会话。',
+      inputSchema: {
+        watch_id: z.string().min(1).describe('要取消的 watch_id'),
+      },
+    },
+    async (args) => {
+      try {
+        const outcome = await manager.cancelWatch(args.watch_id);
+        return jsonTextResult(outcome);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  return server;
+}
