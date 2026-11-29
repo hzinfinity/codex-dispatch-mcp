@@ -235,6 +235,10 @@ describe('codex-dispatch-mcp (单会话与多并发自动建槽 E2E)', () => {
         'codex_watch_list',
         'codex_watch_status',
       ]);
+      const askTool = toolsResp.tools.find((t) => t.name === 'codex_ask');
+      const queueSendTool = toolsResp.tools.find((t) => t.name === 'codex_queue_send');
+      expect(askTool?.inputSchema?.properties).toHaveProperty('exclusive_desktop');
+      expect(queueSendTool?.inputSchema?.properties).toHaveProperty('exclusive_desktop');
 
       // 1. 绑定默认会话 UUID
       const bindResp = await client.callTool({

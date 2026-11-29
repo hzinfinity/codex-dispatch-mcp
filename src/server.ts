@@ -6,7 +6,7 @@ const SandboxEnum = z.enum(['read-only', 'workspace-write', 'danger-full-access'
 const TransportEnum = z.enum(['auto', 'queue', 'exec_resume']);
 const WatchStatusEnum = z.enum(['watching', 'completed', 'aborted', 'timeout', 'cancelled', 'error']);
 
-const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时支持「单会话精简协作」与「多分支 1:1:1 真并发编排」）：
+const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时支持「单会话精简协作」、「多分支 1:1:1 真并发编排」与「静默 Computer Use / 外部浏览器协同」）：
 
 一、单会话协作（最省事）：
 1. 收到用户给的 Codex Thread UUID 后，调用 codex_bind(thread_id) 绑定默认会话，后续派单可省去 thread_id。
@@ -15,8 +15,13 @@ const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时
 
 二、多分支并发编排（无需降级到外部命令行）：
 1. 如需为独立 git worktree 建干净新会话，直接调用 codex_create_session(cwd=<worktree>, project_cwd=<Desktop项目根，可省略自动反查>, name="DEV: <分支名>") 创建持久化 thread_id（默认通过官方 app-server 以 source=vscode 创建，自动归入 Desktop 对应项目分组并授权独立 worktree 可写，同时自动标记走 exec_resume 独立进程并发驱动）。
-2. 多路扇出时每次显式传入各自的 thread_id 与 cwd 调用 codex_queue_send（已绑定 defaultThreadId 不会被覆盖），立刻取回各路 watch_id；若对桌面已有会话使用 transport="auto"，遇到 --resume 唤醒失败告警也会自动切到 exec_resume，绝不静默假成功。
-3. 多路扇入时使用 codex_watch_list 一眼盘点全部并发任务状态，并用 codex_wait_reply(watch_id) 接力回收结果与独立验收。`;
+2. 多路扇出时每次显式传入各自的 thread_id 与 cwd 调用 codex_queue_send（已绑定 defaultThreadId 不会被覆盖），立刻取回各路 watch_id。
+3. 多路扇入时使用 codex_watch_list 一眼盘点全部并发任务状态，并用 codex_wait_reply(watch_id) 接力回收结果与独立验收。
+
+三、静默 Computer Use 与外部浏览器协作：
+1. 为实现完全静默协作（不抢窗口焦点），推荐在配置中设置 CODEX_MCP_DEFAULT_TRANSPORT=exec_resume，避免落入缺少桌面运行时环境的后台 daemon。
+2. 当任务需要操作物理桌面鼠标/键盘（Computer Use）时，在 codex_ask / codex_queue_send 中传入 exclusive_desktop=true，MCP 将自动按 FIFO 串行排队防冲突；普通编码与外部浏览器任务保持 false 并发运行。
+3. 浏览器类任务请在指令中引导 Codex 使用外部浏览器（如本机 Chrome CDP / cdp-desktop / Playwright / agent-browser），不要依赖桌面客户端内置浏览器。`;
 
 /**
  * 统一格式化 MCP 文本返回载荷
@@ -40,7 +45,7 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
   const server = new McpServer(
     {
       name: 'codex-dispatch-mcp',
-      version: '0.6.1',
+      version: '0.7.0',
     },
     {
       instructions: SERVER_INSTRUCTIONS,
@@ -189,6 +194,13 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
           .max(300)
           .optional()
           .describe('本次调用阻塞等待窗口（秒，默认 45 秒；0 表示直等到任务结束或总超时）'),
+        exclusive_desktop: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            '是否申请物理桌面键鼠独占锁（默认 false）。当任务需要通过 Computer Use 操控桌面鼠标/键盘时设为 true，MCP 将自动按 FIFO 队列串行调度防冲突；普通编码或外部浏览器任务保持 false 并发运行',
+          ),
       },
     },
     async (args) => {
@@ -210,6 +222,7 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
           remoteAuthTokenEnv: args.remote_auth_token_env,
           timeoutSec: args.timeout_sec,
           waitWindowSec: args.wait_window_sec,
+          exclusiveDesktop: args.exclusive_desktop,
         });
         // 注意：status === 'watching' 表示长任务在后台继续监听，绝不能标为 isError
         const isError = result.status === 'error' || result.status === 'timeout';
@@ -245,6 +258,13 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
         remote: z.string().optional().describe('可选远端 app server 地址'),
         remote_auth_token_env: z.string().optional().describe('可选远端鉴权 token 环境变量名'),
         timeout_sec: z.number().int().positive().max(7200).optional().describe('后台文件监听总超时秒数'),
+        exclusive_desktop: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            '是否申请物理桌面键鼠独占锁（默认 false）。当任务需要通过 Computer Use 操控桌面鼠标/键盘时设为 true，MCP 将自动按 FIFO 队列串行调度防冲突；普通编码或外部浏览器任务保持 false 并发运行',
+          ),
       },
     },
     async (args) => {
@@ -265,6 +285,7 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
           remote: args.remote,
           remoteAuthTokenEnv: args.remote_auth_token_env,
           timeoutSec: args.timeout_sec,
+          exclusiveDesktop: args.exclusive_desktop,
         });
         return jsonTextResult(output);
       } catch (err) {
@@ -308,7 +329,8 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
     'codex_watch_list',
     {
       title: '列出所有并发监听任务状态',
-      description: '查看当前 MCP 实例中所有活跃与历史监听任务（watch_id、thread_id、cwd、传输通道、状态、事件数），用于多路并发总控盘点。',
+      description:
+        '查看当前 MCP 实例中所有活跃与历史监听任务（watch_id、thread_id、cwd、传输通道、桌面独占锁状态、状态、事件数），用于多路并发总控盘点。',
       inputSchema: {
         status: WatchStatusEnum.optional().describe('可选按状态筛选：watching / completed / aborted / timeout / cancelled / error'),
         limit: z.number().int().min(1).max(200).optional().default(30).describe('返回的最大任务条数'),
@@ -331,7 +353,7 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
     'codex_watch_status',
     {
       title: '查询文件监听状态与实时进度',
-      description: '查询指定 watch_id 的当前状态、传输通道、已捕获的 rollout 事件摘要与 token 用量。',
+      description: '查询指定 watch_id 的当前状态、传输通道、桌面独占锁状态、已捕获的 rollout 事件摘要与 token 用量。',
       inputSchema: {
         watch_id: z.string().min(1).describe('codex_queue_send 或 codex_ask 返回的 watch_id'),
         tail_events: z.number().int().min(0).max(30).optional().default(10).describe('返回的最近事件条数'),

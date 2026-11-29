@@ -201,6 +201,11 @@ export interface ExecResumeHandle {
 }
 
 /**
+ * 物理桌面键鼠独占锁状态
+ */
+export type DesktopLockState = 'none' | 'queued' | 'held' | 'released';
+
+/**
  * 文件监听状态
  */
 export type WatchStatus = 'watching' | 'completed' | 'aborted' | 'timeout' | 'cancelled' | 'error';
@@ -216,6 +221,10 @@ export interface WatchCompletionResult {
   transportUsed?: 'queue' | 'exec_resume';
   /** 若 codex queue --resume 曾产生唤醒失败告警，透出以便诊断 */
   resumeWarning?: string;
+  /** 是否启用物理桌面键鼠独占锁 */
+  exclusiveDesktop?: boolean;
+  /** 物理桌面键鼠独占锁状态 */
+  desktopLockState?: DesktopLockState;
   turnId?: string;
   rootTurnId?: string;
   lastAgentMessage?: string;

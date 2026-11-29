@@ -2,6 +2,8 @@
 
 面向 **Codex 会话（Thread ID）** 的双向通信 MCP Server 与原生文件监听回传桥，同时支持 **单会话极简协作** 与 **多分支 / 多 worktree 并发编排（全程走 MCP，无需降级）**。
 
+> **完整技术文档**：请查看 [MCP_REFERENCE.md](./docs/MCP_REFERENCE.md)（包含架构原理、全部 9 个 MCP Tools 参数手册、多对多并发与静默 Computer Use / 外部浏览器指南、CLI 参数与排错 FAQ）。
+
 ---
 
 ## 一、核心用法
@@ -19,18 +21,22 @@
 
 ---
 
-## 二、核心特性（v0.6.1）
+## 二、核心特性（v0.7.0）
 
-1. **彻底消除 `codex queue --resume` 静默假成功**：
+1. **100% 静默协作 + 物理桌面独占串行锁（`exclusive_desktop`）**：
+   - 推荐配置 `CODEX_MCP_DEFAULT_TRANSPORT=exec_resume` 走独立 CLI 进程静默驱动（不抢桌面窗口焦点，且避开缺少 MSIX 运行时环境的独立后台 `app-server-daemon`）。
+   - 对于需要通过 Windows Computer Use（`mcp__cua_repl`）操控鼠标/键盘的任务，可在 `codex_ask` / `codex_queue_send` 中设置 `exclusive_desktop: true`——MCP 自动按 FIFO 队列串行调度防止多会话抢占键鼠，同时普通代码/外部浏览器任务继续无感并发。
+   - **外部浏览器自动化**：由于 `exec_resume` 无桌面客户端内置浏览器访问宿主（`iab`），涉及网页操作时请在指令中引导 Codex 使用外部浏览器（如本机 Chrome CDP `http://127.0.0.1:9222` / `cdp-desktop`、Playwright 或 `agent-browser`）。
+2. **彻底消除 `codex queue --resume` 静默假成功**：
    - 自动检测 CLI 返回的 `--resume` 唤醒失败告警（`resumeWarning`），防止退出码 0 掩盖“入队无人消费”。
    - 默认 `transport="auto"`：桌面已有会话优先走 `codex queue`，若检测到唤醒失败告警**自动无感切换为 `codex exec resume` 独立进程驱动**（也可开启 `strict_resume=true` 严格拦截报错）。
-2. **自动建槽（`codex_create_session`）+ 并发安全状态隔离**：
+3. **自动建槽（`codex_create_session`）+ 并发安全状态隔离**：
    - 无需手动切去 Codex Desktop 点新建；支持为每个独立 `git worktree` 自动创建 1:1 干净持久化会话并记住其专属 `cwd`。
    - 并发显式传 `thread_id` 不再覆写 `defaultThreadId`；取消或关闭时同步清理 `exec_resume` 子进程树，零孤儿进程。
-3. **原生操作系统文件事件监听（零轮询、零 `sleep`、不读 SQLite）**：
+4. **原生操作系统文件事件监听（零轮询、零 `sleep`、不读 SQLite）**：
    - 使用 Node.js 原生 `fs.watch`（Windows IOCP / macOS `kqueue` & FSEvents / Linux `inotify`）增量读取 `$CODEX_HOME/sessions/**/rollout-*.jsonl`。
    - 自动处理多 rollout 分片滚动与旧回合滞后 `task_complete` 过滤。
-4. **双入口支持（MCP Tools + Antigravity 后台异步任务唤醒 CLI）**：
+5. **双入口支持（MCP Tools + Antigravity 后台异步任务唤醒 CLI）**：
    - **MCP 模式**（`dist/index.js`）：暴露 9 个 MCP 工具。
    - **CLI 桥接模式**（`dist/cli-watch.js` / `codex-session-watch`）：支持 `--transport <auto|queue|exec_resume>`，配合 Antigravity 后台命令自动唤醒 Gemini。
 
@@ -62,7 +68,7 @@ pnpm run typecheck && pnpm run build && pnpm test
         "CODEX_MCP_DEFAULT_TIMEOUT_SEC": "900",
         "CODEX_MCP_WAIT_WINDOW_SEC": "45",
         "CODEX_MCP_DEFAULT_RESUME": "true",
-        "CODEX_MCP_DEFAULT_TRANSPORT": "auto"
+        "CODEX_MCP_DEFAULT_TRANSPORT": "exec_resume"
       }
     }
   }

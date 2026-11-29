@@ -9,6 +9,7 @@ import type {
   BridgeConfig,
   CreateSessionOptions,
   CreateSessionResult,
+  DesktopLockState,
   DispatchTransport,
   ExecResumeHandle,
   ExecResumeOptions,
@@ -60,6 +61,9 @@ interface WatchEntry {
   status: WatchStatus;
   transportUsed: 'queue' | 'exec_resume';
   resumeWarning?: string;
+  exclusiveDesktop: boolean;
+  desktopLockState: DesktopLockState;
+  cancelQueued?: () => void;
   createdAt: string;
   finishedAt?: string;
   abortController: AbortController;
@@ -72,6 +76,16 @@ interface WatchEntry {
   recentEvents: RolloutEventSummary[];
   tokenUsage?: RolloutTokenUsage;
   queueOutput?: string;
+}
+
+/**
+ * 桌面独占锁队列等待项
+ */
+interface DesktopLockQueueItem {
+  watchId: string;
+  entry: WatchEntry;
+  start: () => void;
+  cancel: () => void;
 }
 
 /**
@@ -98,6 +112,8 @@ export interface SendAndWatchInput {
   strictResume?: boolean;
   /** 当 transport=auto 且检测到 --resume 告警时是否自动切为 exec_resume 驱动（默认 true） */
   fallbackOnResumeWarning?: boolean;
+  /** 是否申请物理桌面键鼠独占锁（默认 false；设为 true 时按 FIFO 串行排队防冲突） */
+  exclusiveDesktop?: boolean;
 }
 
 /**
@@ -110,6 +126,9 @@ export interface SendAndWatchOutput {
   status: WatchStatus;
   transportUsed: 'queue' | 'exec_resume';
   resumeWarning?: string;
+  exclusiveDesktop?: boolean;
+  desktopLockState?: DesktopLockState;
+  desktopQueuePosition?: number;
   rolloutFile: string;
   startOffset: number;
   queueOutput?: string;
@@ -125,6 +144,8 @@ export interface WatchStatusView {
   status: WatchStatus;
   transportUsed: 'queue' | 'exec_resume';
   resumeWarning?: string;
+  exclusiveDesktop?: boolean;
+  desktopLockState?: DesktopLockState;
   completed: boolean;
   createdAt: string;
   finishedAt?: string;
@@ -156,6 +177,8 @@ export interface WatchListItem {
   status: WatchStatus;
   transportUsed: 'queue' | 'exec_resume';
   resumeWarning?: string;
+  exclusiveDesktop?: boolean;
+  desktopLockState?: DesktopLockState;
   completed: boolean;
   eventCount: number;
   createdAt: string;
@@ -200,6 +223,8 @@ export class SessionBridgeManager {
   private readonly watches = new Map<string, WatchEntry>();
   private readonly sessionMeta = new Map<string, SessionRuntimeMeta>();
   private defaultThreadId?: string;
+  private desktopLockHolderWatchId?: string;
+  private readonly desktopLockQueue: DesktopLockQueueItem[] = [];
   private shuttingDown = false;
   private readonly effectiveCreator: (
     options: CreateSessionOptions,
@@ -297,6 +322,8 @@ export class SessionBridgeManager {
     total: number;
     watchingCount: number;
     defaultThreadId?: string;
+    desktopLockHolderWatchId?: string;
+    desktopQueueLength: number;
     watches: WatchListItem[];
   } {
     const all = Array.from(this.watches.values()).sort(
@@ -310,6 +337,8 @@ export class SessionBridgeManager {
       total: filtered.length,
       watchingCount,
       defaultThreadId: this.defaultThreadId,
+      desktopLockHolderWatchId: this.desktopLockHolderWatchId,
+      desktopQueueLength: this.desktopLockQueue.length,
       watches: filtered.slice(0, limit).map((item) => ({
         watchId: item.watchId,
         threadId: item.threadId,
@@ -317,6 +346,8 @@ export class SessionBridgeManager {
         status: item.status,
         transportUsed: item.transportUsed,
         resumeWarning: item.resumeWarning,
+        exclusiveDesktop: item.exclusiveDesktop,
+        desktopLockState: item.desktopLockState,
         completed: TERMINAL_STATUSES.has(item.status),
         eventCount: item.eventCount,
         createdAt: item.createdAt,
@@ -326,7 +357,8 @@ export class SessionBridgeManager {
   }
 
   /**
-   * 记录当前 rollout 字节偏移并挂起原生文件监听，随后通过 `codex queue` 或 `codex exec resume` 驱动目标会话执行
+   * 记录当前 rollout 字节偏移并挂起原生文件监听，随后通过 `codex queue` 或 `codex exec resume` 驱动目标会话执行；
+   * 若开启 `exclusiveDesktop=true`，则通过 FIFO 桌面独占锁自动串行排队，避免多个 Computer Use 任务抢占键鼠。
    */
   async sendAndWatch(input: SendAndWatchInput): Promise<SendAndWatchOutput> {
     if (this.shuttingDown) {
@@ -358,6 +390,7 @@ export class SessionBridgeManager {
       initialTransport = cachedMeta?.preferredTransport === 'exec_resume' ? 'exec_resume' : 'queue';
     }
 
+    const exclusiveDesktop = input.exclusiveDesktop === true;
     const startOffset = sessionInfo.sizeBytes;
     const timeoutSec = input.timeoutSec && input.timeoutSec > 0 ? input.timeoutSec : this.config.defaultTimeoutSec;
     const watchId = generateWatchId();
@@ -372,6 +405,8 @@ export class SessionBridgeManager {
       latestOffset: startOffset,
       status: 'watching',
       transportUsed: initialTransport,
+      exclusiveDesktop,
+      desktopLockState: exclusiveDesktop ? 'queued' : 'none',
       createdAt: new Date().toISOString(),
       abortController,
       promise: undefined as unknown as Promise<WatchCompletionResult>,
@@ -379,14 +414,205 @@ export class SessionBridgeManager {
       recentEvents: [],
     };
 
+    if (!exclusiveDesktop) {
+      this.watches.set(watchId, entry);
+      return this.startWatchExecution({
+        entry,
+        input,
+        initialTransport,
+        requestedTransport,
+        effectiveCwd,
+        effectiveWritableRoots,
+        timeoutSec,
+        deleteOnStartFailure: true,
+      });
+    }
+
+    // 申请物理桌面键鼠独占锁：无人持有则立即占位执行，否则进入 FIFO 排队队列
+    if (!this.desktopLockHolderWatchId) {
+      this.desktopLockHolderWatchId = watchId;
+      entry.desktopLockState = 'held';
+      this.watches.set(watchId, entry);
+
+      const output = await this.startWatchExecution({
+        entry,
+        input,
+        initialTransport,
+        requestedTransport,
+        effectiveCwd,
+        effectiveWritableRoots,
+        timeoutSec,
+        deleteOnStartFailure: true,
+        onLockRelease: () => this.releaseDesktopLock(watchId),
+      });
+      return {
+        ...output,
+        exclusiveDesktop: true,
+        desktopLockState: entry.desktopLockState,
+        desktopQueuePosition: 0,
+      };
+    }
+
+    // 已有其他独占任务正在执行，创建延迟完成 Promise 并排入 FIFO 队列
+    let resolveDeferred!: (res: WatchCompletionResult) => void;
+    const deferredPromise = new Promise<WatchCompletionResult>((resolve) => {
+      resolveDeferred = resolve;
+    });
+    entry.promise = deferredPromise;
+    entry.desktopLockState = 'queued';
+    this.watches.set(watchId, entry);
+
+    const queueItem: DesktopLockQueueItem = {
+      watchId,
+      entry,
+      start: () => {
+        void (async () => {
+          try {
+            await this.startWatchExecution({
+              entry,
+              input,
+              initialTransport,
+              requestedTransport,
+              effectiveCwd,
+              effectiveWritableRoots,
+              timeoutSec,
+              deleteOnStartFailure: false,
+              replaceEntryPromise: false,
+              onLockRelease: () => this.releaseDesktopLock(watchId),
+              onWatchSettled: (res) => {
+                resolveDeferred(res);
+              },
+            });
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            entry.status = 'error';
+            entry.finishedAt = new Date().toISOString();
+            entry.desktopLockState = 'released';
+            const errResult: WatchCompletionResult = {
+              watchId,
+              threadId: entry.threadId,
+              status: 'error',
+              transportUsed: entry.transportUsed,
+              resumeWarning: entry.resumeWarning,
+              exclusiveDesktop: true,
+              desktopLockState: 'released',
+              error: errMsg,
+              rolloutFile: entry.rolloutFile,
+              startOffset: entry.startOffset,
+              endOffset: entry.latestOffset,
+              eventCount: entry.eventCount,
+              recentEvents: [...entry.recentEvents],
+              tokenUsage: entry.tokenUsage,
+            };
+            entry.result = errResult;
+            this.releaseDesktopLock(watchId);
+            resolveDeferred(errResult);
+          }
+        })();
+      },
+      cancel: () => {
+        const idx = this.desktopLockQueue.indexOf(queueItem);
+        if (idx !== -1) {
+          this.desktopLockQueue.splice(idx, 1);
+        }
+        entry.cancelQueued = undefined;
+        if (TERMINAL_STATUSES.has(entry.status)) {
+          return;
+        }
+        entry.status = 'cancelled';
+        entry.desktopLockState = 'released';
+        entry.finishedAt = new Date().toISOString();
+        const cancelledResult: WatchCompletionResult = {
+          watchId,
+          threadId: entry.threadId,
+          status: 'cancelled',
+          transportUsed: entry.transportUsed,
+          exclusiveDesktop: true,
+          desktopLockState: 'released',
+          rolloutFile: entry.rolloutFile,
+          startOffset: entry.startOffset,
+          endOffset: entry.latestOffset,
+          eventCount: entry.eventCount,
+          recentEvents: [...entry.recentEvents],
+          tokenUsage: entry.tokenUsage,
+        };
+        entry.result = cancelledResult;
+        resolveDeferred(cancelledResult);
+      },
+    };
+
+    entry.cancelQueued = queueItem.cancel;
+    this.desktopLockQueue.push(queueItem);
+    const desktopQueuePosition = this.desktopLockQueue.length;
+
+    return {
+      watchId,
+      threadId: sessionInfo.threadId,
+      cwd: effectiveCwd,
+      status: 'watching',
+      transportUsed: initialTransport,
+      exclusiveDesktop: true,
+      desktopLockState: 'queued',
+      desktopQueuePosition,
+      rolloutFile: sessionInfo.rolloutFile,
+      startOffset,
+    };
+  }
+
+  /**
+   * 真正挂起 rollout 原生文件监听并下发 Codex 任务（支持即时执行与队列唤醒执行）
+   */
+  private async startWatchExecution(params: {
+    entry: WatchEntry;
+    input: SendAndWatchInput;
+    initialTransport: 'queue' | 'exec_resume';
+    requestedTransport: DispatchTransport;
+    effectiveCwd?: string;
+    effectiveWritableRoots?: string[];
+    timeoutSec: number;
+    deleteOnStartFailure: boolean;
+    replaceEntryPromise?: boolean;
+    onLockRelease?: () => void;
+    onWatchSettled?: (result: WatchCompletionResult) => void;
+  }): Promise<SendAndWatchOutput> {
+    const {
+      entry,
+      input,
+      initialTransport,
+      requestedTransport,
+      effectiveCwd,
+      effectiveWritableRoots,
+      timeoutSec,
+      deleteOnStartFailure,
+      replaceEntryPromise = true,
+      onLockRelease,
+      onWatchSettled,
+    } = params;
+
+    // 唤醒执行前重新读取最新 rollout 分片与偏移，避免排队期间同一会话发生写入导致旧偏移滞后
+    const latestSessionInfo = locateRolloutFile(this.config.sessionsDir, entry.threadId);
+    const startOffset = latestSessionInfo.sizeBytes;
+    entry.rolloutFile = latestSessionInfo.rolloutFile;
+    entry.startOffset = startOffset;
+    entry.latestOffset = startOffset;
+
+    let lockReleased = false;
+    const ensureLockReleased = () => {
+      if (lockReleased) {
+        return;
+      }
+      lockReleased = true;
+      onLockRelease?.();
+    };
+
     const watchPromise = this.watcherFn({
       sessionsDir: this.config.sessionsDir,
-      threadId: sessionInfo.threadId,
-      filePath: sessionInfo.rolloutFile,
+      threadId: entry.threadId,
+      filePath: entry.rolloutFile,
       startOffset,
       requireNewTurn: true,
       timeoutSec,
-      signal: abortController.signal,
+      signal: entry.abortController.signal,
       onEvent: (ev: ParsedRolloutEvent) => {
         entry.eventCount += 1;
         entry.recentEvents.push(ev.summary);
@@ -398,41 +624,79 @@ export class SessionBridgeManager {
         }
         this.refreshLatestOffset(entry);
       },
-    }).then((res) => {
-      let finalStatus = res.status;
-      let finalError = res.error;
-      let finalMessage = res.lastAgentMessage;
+    })
+      .then((res) => {
+        let finalStatus = res.status;
+        let finalError = res.error;
+        let finalMessage = res.lastAgentMessage;
 
-      if (finalStatus === 'cancelled' && entry.execFallbackError) {
-        finalStatus = 'error';
-        finalError = entry.execFallbackError;
-      } else if (finalStatus === 'cancelled' && entry.execFallbackMessage !== undefined) {
-        finalStatus = 'completed';
-        finalMessage = entry.execFallbackMessage;
-      }
+        if (finalStatus === 'cancelled' && entry.execFallbackError) {
+          finalStatus = 'error';
+          finalError = entry.execFallbackError;
+        } else if (finalStatus === 'cancelled' && entry.execFallbackMessage !== undefined) {
+          finalStatus = 'completed';
+          finalMessage = entry.execFallbackMessage;
+        }
 
-      const enriched: WatchCompletionResult = {
-        ...res,
-        watchId,
-        status: finalStatus,
-        error: finalError,
-        lastAgentMessage: finalMessage,
-        transportUsed: entry.transportUsed,
-        resumeWarning: entry.resumeWarning,
-      };
-      entry.status = enriched.status;
-      entry.latestOffset = enriched.endOffset;
-      entry.finishedAt = new Date().toISOString();
-      entry.result = enriched;
-      return enriched;
-    });
+        if (entry.exclusiveDesktop) {
+          entry.desktopLockState = 'released';
+        }
 
-    entry.promise = watchPromise;
-    this.watches.set(watchId, entry);
+        const enriched: WatchCompletionResult = {
+          ...res,
+          watchId: entry.watchId,
+          status: finalStatus,
+          error: finalError,
+          lastAgentMessage: finalMessage,
+          transportUsed: entry.transportUsed,
+          resumeWarning: entry.resumeWarning,
+          exclusiveDesktop: entry.exclusiveDesktop,
+          desktopLockState: entry.desktopLockState,
+        };
+        entry.status = enriched.status;
+        entry.latestOffset = enriched.endOffset;
+        entry.finishedAt = new Date().toISOString();
+        entry.result = enriched;
+        ensureLockReleased();
+        onWatchSettled?.(enriched);
+        return enriched;
+      })
+      .catch((err) => {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (entry.exclusiveDesktop) {
+          entry.desktopLockState = 'released';
+        }
+        const errResult: WatchCompletionResult = {
+          watchId: entry.watchId,
+          threadId: entry.threadId,
+          status: 'error',
+          transportUsed: entry.transportUsed,
+          resumeWarning: entry.resumeWarning,
+          exclusiveDesktop: entry.exclusiveDesktop,
+          desktopLockState: entry.desktopLockState,
+          error: errMsg,
+          rolloutFile: entry.rolloutFile,
+          startOffset: entry.startOffset,
+          endOffset: entry.latestOffset,
+          eventCount: entry.eventCount,
+          recentEvents: [...entry.recentEvents],
+          tokenUsage: entry.tokenUsage,
+        };
+        entry.status = 'error';
+        entry.finishedAt = new Date().toISOString();
+        entry.result = errResult;
+        ensureLockReleased();
+        onWatchSettled?.(errResult);
+        return errResult;
+      });
+
+    if (replaceEntryPromise) {
+      entry.promise = watchPromise;
+    }
 
     if (initialTransport === 'exec_resume') {
       this.launchExecResumeDriver(entry, {
-        threadId: sessionInfo.threadId,
+        threadId: entry.threadId,
         message: input.message,
         cwd: effectiveCwd,
         writableRoots: effectiveWritableRoots,
@@ -444,35 +708,51 @@ export class SessionBridgeManager {
       });
 
       return {
-        watchId,
-        threadId: sessionInfo.threadId,
+        watchId: entry.watchId,
+        threadId: entry.threadId,
         cwd: effectiveCwd,
         status: 'watching',
         transportUsed: 'exec_resume',
-        rolloutFile: sessionInfo.rolloutFile,
+        exclusiveDesktop: entry.exclusiveDesktop,
+        desktopLockState: entry.desktopLockState,
+        rolloutFile: entry.rolloutFile,
         startOffset,
       };
     }
 
     // 在监听已挂起的前提下调用 codex queue 投递消息，避免丢失极快响应
-    const queueResult = await this.queueSender(
-      {
-        threadId: sessionInfo.threadId,
-        message: input.message,
-        resume: input.resume ?? this.config.defaultResume,
-        cwd: effectiveCwd,
-        profile: input.profile,
-        configOverrides: input.configOverrides,
-        remote: input.remote,
-        remoteAuthTokenEnv: input.remoteAuthTokenEnv,
-      },
-      this.config.codexBin,
-    );
+    let queueResult: QueueSendResult;
+    try {
+      queueResult = await this.queueSender(
+        {
+          threadId: entry.threadId,
+          message: input.message,
+          resume: input.resume ?? this.config.defaultResume,
+          cwd: effectiveCwd,
+          profile: input.profile,
+          configOverrides: input.configOverrides,
+          remote: input.remote,
+          remoteAuthTokenEnv: input.remoteAuthTokenEnv,
+        },
+        this.config.codexBin,
+      );
+    } catch (err) {
+      entry.abortController.abort();
+      await watchPromise.catch(() => undefined);
+      if (deleteOnStartFailure) {
+        this.watches.delete(entry.watchId);
+      }
+      ensureLockReleased();
+      throw err;
+    }
 
     if (!queueResult.ok) {
-      abortController.abort();
+      entry.abortController.abort();
       await watchPromise.catch(() => undefined);
-      this.watches.delete(watchId);
+      if (deleteOnStartFailure) {
+        this.watches.delete(entry.watchId);
+      }
+      ensureLockReleased();
       const errDetail = queueResult.stderr || queueResult.stdout || `退出码 ${queueResult.exitCode}`;
       throw new Error(`调用 ${queueResult.commandSummary} 投递消息失败：${errDetail}`);
     }
@@ -481,9 +761,12 @@ export class SessionBridgeManager {
       entry.resumeWarning = queueResult.resumeWarning;
 
       if (input.strictResume) {
-        abortController.abort();
+        entry.abortController.abort();
         await watchPromise.catch(() => undefined);
-        this.watches.delete(watchId);
+        if (deleteOnStartFailure) {
+          this.watches.delete(entry.watchId);
+        }
+        ensureLockReleased();
         throw new Error(
           `codex queue --resume 唤醒会话失败（strict_resume 已拦截静默假成功）：${queueResult.resumeWarning}`,
         );
@@ -492,9 +775,9 @@ export class SessionBridgeManager {
       if (requestedTransport === 'auto' && input.fallbackOnResumeWarning !== false) {
         // 自动接管：记住该会话后续优先走 exec_resume，并立即拉起进程驱动，不丢弃已挂起的原生 fs.watch
         entry.transportUsed = 'exec_resume';
-        this.mergeSessionMeta(sessionInfo.threadId, { preferredTransport: 'exec_resume' });
+        this.mergeSessionMeta(entry.threadId, { preferredTransport: 'exec_resume' });
         this.launchExecResumeDriver(entry, {
-          threadId: sessionInfo.threadId,
+          threadId: entry.threadId,
           message: input.message,
           cwd: effectiveCwd,
           writableRoots: effectiveWritableRoots,
@@ -510,16 +793,44 @@ export class SessionBridgeManager {
     entry.queueOutput = queueResult.stdout || undefined;
 
     return {
-      watchId,
-      threadId: sessionInfo.threadId,
+      watchId: entry.watchId,
+      threadId: entry.threadId,
       cwd: effectiveCwd,
       status: 'watching',
       transportUsed: entry.transportUsed,
       resumeWarning: entry.resumeWarning,
-      rolloutFile: sessionInfo.rolloutFile,
+      exclusiveDesktop: entry.exclusiveDesktop,
+      desktopLockState: entry.desktopLockState,
+      rolloutFile: entry.rolloutFile,
       startOffset,
       queueOutput: entry.queueOutput,
     };
+  }
+
+  /**
+   * 释放当前桌面独占锁并按 FIFO 顺序唤醒队列中的下一个任务
+   */
+  private releaseDesktopLock(watchId: string): void {
+    const currentEntry = this.watches.get(watchId);
+    if (currentEntry && currentEntry.exclusiveDesktop && currentEntry.desktopLockState !== 'released') {
+      currentEntry.desktopLockState = 'released';
+    }
+    if (this.desktopLockHolderWatchId !== watchId) {
+      return;
+    }
+    this.desktopLockHolderWatchId = undefined;
+
+    while (this.desktopLockQueue.length > 0 && !this.shuttingDown) {
+      const nextItem = this.desktopLockQueue.shift()!;
+      if (TERMINAL_STATUSES.has(nextItem.entry.status)) {
+        continue;
+      }
+      this.desktopLockHolderWatchId = nextItem.watchId;
+      nextItem.entry.desktopLockState = 'held';
+      nextItem.entry.cancelQueued = undefined;
+      nextItem.start();
+      break;
+    }
   }
 
   /**
@@ -577,14 +888,20 @@ export class SessionBridgeManager {
         }
 
         this.refreshLatestOffset(entry);
+        const waitAction =
+          entry.desktopLockState === 'queued'
+            ? `该任务正在物理桌面独占锁队列中排队等待前序 Computer Use 任务完成。请直接调用 codex_wait_reply(watch_id="${entry.watchId}") 继续等待结果，切勿轮询或 sleep。`
+            : `Codex 仍在执行长任务，后台原生文件监听未中断。请直接调用 codex_wait_reply(watch_id="${entry.watchId}") 继续等待结果，切勿轮询或 sleep。`;
         return {
           watchId: entry.watchId,
           threadId: entry.threadId,
           status: entry.status,
           transportUsed: entry.transportUsed,
           resumeWarning: entry.resumeWarning,
+          exclusiveDesktop: entry.exclusiveDesktop,
+          desktopLockState: entry.desktopLockState,
           timedOutWaitWindow: true,
-          nextAction: `Codex 仍在执行长任务，后台原生文件监听未中断。请直接调用 codex_wait_reply(watch_id="${entry.watchId}") 继续等待结果，切勿轮询或 sleep。`,
+          nextAction: waitAction,
           rolloutFile: entry.rolloutFile,
           startOffset: entry.startOffset,
           endOffset: entry.latestOffset,
@@ -619,6 +936,8 @@ export class SessionBridgeManager {
       latestOffset: startOffset,
       status: 'watching',
       transportUsed: 'queue',
+      exclusiveDesktop: false,
+      desktopLockState: 'none',
       createdAt: new Date().toISOString(),
       abortController,
       promise: undefined as unknown as Promise<WatchCompletionResult>,
@@ -678,6 +997,8 @@ export class SessionBridgeManager {
       status: entry.status,
       transportUsed: entry.transportUsed,
       resumeWarning: entry.resumeWarning,
+      exclusiveDesktop: entry.exclusiveDesktop,
+      desktopLockState: entry.desktopLockState,
       completed: TERMINAL_STATUSES.has(entry.status),
       createdAt: entry.createdAt,
       finishedAt: entry.finishedAt,
@@ -704,6 +1025,16 @@ export class SessionBridgeManager {
       };
     }
 
+    if (entry.cancelQueued) {
+      entry.cancelQueued();
+      const finalResult = await entry.promise;
+      return {
+        watchId: entry.watchId,
+        status: finalResult.status,
+        changed: true,
+      };
+    }
+
     if (entry.execHandle) {
       await entry.execHandle.cancel().catch(() => undefined);
     }
@@ -724,6 +1055,11 @@ export class SessionBridgeManager {
     const pending: Array<Promise<unknown>> = [];
     for (const entry of this.watches.values()) {
       if (!TERMINAL_STATUSES.has(entry.status)) {
+        if (entry.cancelQueued) {
+          entry.cancelQueued();
+          pending.push(entry.promise.catch(() => undefined));
+          continue;
+        }
         if (entry.execHandle) {
           pending.push(entry.execHandle.cancel().catch(() => undefined));
         }
@@ -731,6 +1067,7 @@ export class SessionBridgeManager {
         pending.push(entry.promise.catch(() => undefined));
       }
     }
+    this.desktopLockHolderWatchId = undefined;
     await Promise.all(pending);
   }
 

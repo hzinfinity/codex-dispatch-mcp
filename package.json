@@ -1,6 +1,6 @@
 {
   "name": "codex-dispatch-mcp",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "面向已有 Codex 会话的双向通信 MCP Server 与原生文件监听回传桥（codex queue + fs.watch）",
   "type": "module",
   "main": "./dist/index.js",
