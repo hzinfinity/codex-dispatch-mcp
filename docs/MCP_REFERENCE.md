@@ -1,4 +1,4 @@
-# `codex-dispatch-mcp` 技术参考文档（v0.7.0）
+# `codex-dispatch-mcp` 技术参考文档（v0.8.0）
 
 > 面向 **Codex 会话（Thread ID）** 的静默双向通信 MCP Server 与原生文件监听回传桥。支持「单会话极简协作」、「1 主控 → N Subagent → N Codex 多对多并发编排」以及「静默 Windows Computer Use + 外部浏览器协同」。
 
@@ -31,25 +31,58 @@
 flowchart LR
     Master["Antigravity 主控会话"] -->|"invoke_subagent / send_message"| SubA["AGY Subagent a"]
     Master -->|"invoke_subagent / send_message"| SubB["AGY Subagent b"]
-    Master -->|"codex_create_session / codex_watch_list"| MCP["codex-dispatch-mcp (v0.7.0)"]
+    Master -->|"codex_create_session / codex_watch_list / codex_archive_session"| MCP["codex-dispatch-mcp (v0.8.0 - 10 Tools)"]
+    Master -.->|"ConversationService 归档 AGY 会话"| AGYArchive["Antigravity 会话归档"]
 
-    SubA -->|"codex_ask / codex_queue_send"| MCP
-    SubB -->|"codex_ask / codex_queue_send"| MCP
+    SubA -->|"codex_ask / codex_queue_send / codex_wait_reply"| MCP
+    SubB -->|"codex_ask / codex_queue_send / codex_wait_reply"| MCP
 
-    MCP -->|"app-server --stdio (source=vscode)"| Store["$CODEX_HOME/sessions/**/rollout-*.jsonl"]
-    MCP -->|"普通任务并发: codex exec resume"| CodexA["Codex 会话 a"]
-    MCP -->|"exclusive_desktop=true: FIFO 队列串行"| CodexB["Codex 会话 b"]
+    MCP -->|"app-server --stdio (thread/start / thread/archive)"| AppServer["codex app-server (source=vscode)"]
+    AppServer -->|"建槽 / 归档状态同步"| Store["$CODEX_HOME/sessions/**/rollout-*.jsonl"]
+
+    MCP -->|"普通任务并发: codex exec resume"| CodexA["Codex 会话 a (静默执行)"]
+    MCP -->|"exclusive_desktop=true: FIFO 队列串行"| CodexB["Codex 会话 b (桌面独占)"]
 
     CodexA -->|"追加回合事件"| Store
     CodexB -->|"追加回合事件"| Store
-    Store -->|"fs.watch 增量偏移监听"| MCP
+    Store -->|"原生 fs.watch 增量偏移监听"| MCP
 
     CodexA -->|"外部浏览器任务"| ExtBrowser["Chrome CDP / Playwright / agent-browser"]
-    CodexB -->|"桌面键鼠操控"| WinCUA["Windows Computer Use (cua_repl)"]
-    Store -.->|"共享持久化会话列表"| Desktop["Codex Desktop 侧边栏"]
+    CodexB -->|"物理桌面键鼠操控"| WinCUA["Windows Computer Use (mcp__cua_repl)"]
+    Store -.->|"共享持久化与项目分组"| Desktop["Codex Desktop 侧边栏"]
 ```
 
-### 2.2 关键底层机制
+### 2.2 全生命周期调度流程图（v0.8.0）
+
+```mermaid
+flowchart TD
+    S1["1. 建槽与归组: codex_create_session(cwd, name)"] --> S2["反查 git worktree 与 .codex-global-state.json 匹配 project_cwd 并注入 writable_roots"]
+    S2 --> S3["codex app-server --stdio 执行 thread/start 与 thread/name/set (Desktop 立即可见)"]
+    S3 --> S4["2. 派单前预挂监听: 记录 rollout-*.jsonl 字节偏移并挂起原生 fs.watch"]
+
+    S4 --> D1{"是否设置 exclusive_desktop=true ?"}
+    D1 -->|"否 (普通编码 / 外部浏览器)"| E1["并发直发: codex exec resume (或 auto 模式 queue 告警自愈切换 exec_resume)"]
+    D1 -->|"是 (Windows Computer Use 键鼠操作)"| L1["进入 desktopLockQueue FIFO 排队 (状态: queued)"]
+    L1 --> L2["获得物理桌面锁 (状态: held) 后拉起 exec_resume 操控 mcp__cua_repl"]
+    L2 --> L3["本轮完成释放桌面锁 (状态: released) 并唤醒队列下一任务"]
+
+    E1 --> W1["3. 原生事件监听: RolloutWatcher 增量解析 JSONL (过滤旧回合与追踪新分片)"]
+    L3 --> W1
+
+    W1 --> D2{"45s 安全等待窗口内捕获 task_complete / turn_aborted ?"}
+    D2 -->|"否 (仍在执行)"| W2["返回 status=watching 与 watch_id (后台监听不中断)"]
+    D2 -->|"是 (本轮结束)"| R1["4. 回传完整回复、耗时与 token 统计供主控或 Subagent 验收"]
+    W2 -->|"调用方无轮询接力: codex_wait_reply(watch_id)"| W1
+
+    R1 --> D3{"验收是否全部通过 ?"}
+    D3 -->|"未通过 (继续追单)"| S4
+    D3 -->|"全部通过 (进入收口)"| A1["5. 双侧归档: 调用 codex_archive_session(thread_id)"]
+    A1 --> A2["自动取消本会话活跃 fs.watch、终止关联子进程并解绑 defaultThreadId"]
+    A2 --> A3["app-server 执行 thread/archive (遇 Windows 文件锁最多退避重试 3 次, 可选 unarchive 恢复)"]
+    A3 --> A4["主控调用 Antigravity ConversationService 归档 AGY 会话 (双侧闭环完成)"]
+```
+
+### 2.3 关键底层机制
 
 1. **零轮询原生监听（`RolloutWatcher`）**
    - 派单前先记录目标 `rollout-*.jsonl` 的当前字节偏移 `startOffset` 并挂起 `fs.watch`，再下发指令，避免错过极快返回。
@@ -113,7 +146,7 @@ pnpm run typecheck && pnpm run build && pnpm test
 
 ---
 
-## 4. MCP Tools 全量参考手册（共 9 个）
+## 4. MCP Tools 全量参考手册（共 10 个）
 
 ### 4.1 `codex_create_session` — 创建持久化 Codex 会话
 在指定目录冷启动创建全新的持久化 Codex 会话并返回 `threadId`、`rolloutFile` 与桌面可见性提示。
@@ -230,7 +263,23 @@ pnpm run typecheck && pnpm run build && pnpm test
 
 ---
 
-## 5. 四大典型协同模式与最佳实践
+### 4.10 `codex_archive_session` — 归档或恢复 Codex 会话
+基于官方 `codex app-server --stdio` 的 `thread/archive` / `thread/unarchive` JSON-RPC 接口执行归档或恢复（不触碰 SQLite）。归档前自动取消该会话在本 MCP 内的活跃 `fs.watch` 与关联子进程，并在命中 `defaultThreadId` 时自动解绑。
+
+| 参数名 | 类型 | 默认值 / 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `thread_id` | `string` | 可选 | 目标 Thread ID（已用 `codex_bind` 绑定时可省略） |
+| `unarchive` | `boolean` | `false` | 设为 `true` 时调用 `thread/unarchive` 取消归档恢复会话 |
+| `timeout_sec` | `integer` | `30`（`1..300`） | JSON-RPC 归档超时秒数 |
+| `config_overrides` | `string[]` | 可选 | `-c key=value` 配置覆盖项 |
+
+**关键返回字段**：`threadId`、`action`（`archive` / `unarchive`）、`archived`、`cancelledWatchIds`、`unboundDefault`、`attempts`、`rolloutFile`、`hint`。
+
+> **重要说明**：不可让 Codex 在自身仍在执行的回合内归档自己；若目标会话正在 Codex Desktop UI 中被点开占用，Windows 文件锁可能阻止外部归档（遇到瞬态占锁会自动退避重试最多 3 次，持久占锁会提示在桌面端切走页签或手动归档）。
+
+---
+
+## 5. 五大典型协同模式与最佳实践
 
 ### 5.1 模式一：单会话极简协作
 1. 调用 `codex_bind(thread_id="<UUID>")` 绑定目标会话。
@@ -252,6 +301,11 @@ pnpm run typecheck && pnpm run build && pnpm test
 由于 `exec_resume` 进程没有 Codex Desktop 内置浏览器宿主（`iab`），**不要让 Codex 在 `exec_resume` 下调用内置浏览器**；请在派单指令中明确引导其使用外部浏览器方案：
 - **Chrome CDP 复用（推荐，配合本仓库 `cdp-desktop`）**：引导 Codex 连接已开启调试端口的本机 Chrome（`http://127.0.0.1:9222/json/version`，注意绕过 localhost 代理）。
 - **Playwright / `agent-browser`**：直接由 Codex 启动独立浏览器或无头/有头 Playwright 会话完成页面交互与截图验收。
+
+### 5.5 模式五：任务收口与双侧自动归档
+1. 等待 Codex 末轮任务完全结束并验收完毕（切勿在 Codex 自身仍在运行回合时让它自归档）。
+2. 主控调用 `codex_archive_session(thread_id="<UUID>")` 清理本 MCP 活跃监听并归档 Codex 会话；若需恢复可传 `unarchive: true`。
+3. 随后主控调用 Antigravity 内置 `ConversationService/UpdateConversation({"conversationId": "<AGY_ID>", "annotations": {"archived": true}})`，实现双侧会话同步归档。
 
 ---
 
@@ -287,9 +341,9 @@ codex-session-watch --thread <THREAD_ID> --watch-only [选项]
 | 文件 | 核心职责 |
 | :--- | :--- |
 | `src/index.ts` | MCP Server 启动入口（`StdioServerTransport`）与 `SIGINT`/`SIGTERM` 优雅关闭 |
-| `src/server.ts` | 注册 9 个 MCP Tools、参数 Zod 校验与 `SERVER_INSTRUCTIONS` |
-| `src/bridge-manager.ts` | 核心协调器：会话元数据缓存、传输路由、`exclusive_desktop` FIFO 锁、监听生命周期管理 |
-| `src/codex-app-server.ts` | `codex app-server --stdio` JSON-RPC 建槽客户端（支持 `source=vscode`、`name`、`writableRoots`） |
+| `src/server.ts` | 注册 10 个 MCP Tools、参数 Zod 校验与 `SERVER_INSTRUCTIONS` |
+| `src/bridge-manager.ts` | 核心协调器：会话元数据缓存、传输路由、`exclusive_desktop` FIFO 锁、归档清理与监听生命周期管理 |
+| `src/codex-app-server.ts` | `codex app-server --stdio` JSON-RPC 建槽与 `thread/archive` / `thread/unarchive` 归档客户端 |
 | `src/codex-exec-bridge.ts` | `codex exec` / `codex exec resume --json` 独立进程驱动与子进程树清理 |
 | `src/codex-queue.ts` | `codex queue --resume` 封装及唤醒失败告警（`resumeWarning`）检测 |
 | `src/codex-binary.ts` | 跨平台 `codex` CLI 定位（Windows `where.exe` + 解析 `codex.js` 绕开 shell 包装层）与进程树强杀 |
@@ -297,14 +351,14 @@ codex-session-watch --thread <THREAD_ID> --watch-only [选项]
 | `src/rollout-parser.ts` | Rollout JSONL 单行解析器（提取 `task_started` / `task_complete` / `turn_aborted` / `token_count`） |
 | `src/session-locator.ts` | 扫描 `$CODEX_HOME/sessions`、读取 `session_index.jsonl`、反查 `git worktree` 与 `.codex-global-state.json` |
 | `src/config.ts` | 加载并校验全部 `CODEX_*` 环境变量 |
-| `src/types.ts` | 公共 TypeScript 类型定义（`DispatchTransport`、`DesktopLockState`、`WatchCompletionResult` 等） |
+| `src/types.ts` | 公共 TypeScript 类型定义（`DispatchTransport`、`DesktopLockState`、`ArchiveSessionResult`、`WatchCompletionResult` 等） |
 | `src/cli-watch.ts` | `codex-session-watch` 独立命令行桥接入口 |
 
 ### 7.2 测试目录（`tests/`）
-- `tests/bridge-manager.test.ts`：单会话、多会话防覆写、`resumeWarning` 自愈、`exclusive_desktop` FIFO 锁排队/取消/异常释放测试
-- `tests/codex-app-server.test.ts`：桌面可见建槽、`projectCwd` / `writableRoots` 与 `git worktree` 反查测试
+- `tests/bridge-manager.test.ts`：单会话、多会话防覆写、`resumeWarning` 自愈、`exclusive_desktop` FIFO 锁与归档生命周期清理测试
+- `tests/codex-app-server.test.ts`：桌面可见建槽、`projectCwd` / `writableRoots`、`git worktree` 反查与 `thread/archive` 重试测试
 - `tests/codex-queue.test.ts`：`resumeWarning` 正则匹配测试
-- `tests/mcp-e2e.test.ts`：Stdio MCP 全链路端到端测试（9 个工具 + schema + `codex-session-watch` CLI）
+- `tests/mcp-e2e.test.ts`：Stdio MCP 全链路端到端测试（10 个工具 + schema + `codex-session-watch` CLI）
 - `tests/rollout-parser.test.ts` & `tests/rollout-watcher.test.ts`：JSONL 解析、跨分片切换与旧回合过滤测试
 
 ---
@@ -342,3 +396,4 @@ codex-session-watch --thread <THREAD_ID> --watch-only [选项]
 | `v0.6.0` | 新增 `project_cwd` 与 `writable_roots`，支持独立 `git worktree` 归入 Desktop 项目分组 |
 | `v0.6.1` | 新增 `auto_detect_project_cwd`，自动通过 `git worktree` 主仓库反查匹配 `.codex-global-state.json` 项目 |
 | `v0.7.0` | 确立静默协作主力架构：新增 `exclusive_desktop` FIFO 桌面独占锁、透出锁队列状态、完善外部浏览器与 Computer Use 分工规范 |
+| `v0.8.0` | 新增 `codex_archive_session`（`thread/archive` / `thread/unarchive` JSON-RPC + 自动清理本地监听 + Windows 瞬态锁重试），补齐双侧自动归档收口 |

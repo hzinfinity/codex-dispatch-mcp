@@ -335,3 +335,116 @@ rl.on('line', (line) => {
     expect(res.desktopVisibilityHint).toContain('my-game-repo');
   });
 });
+
+describe('archiveCodexSession (app-server --stdio)', () => {
+  it('能够通过 thread/archive 归档会话并通过 thread/unarchive 恢复', async () => {
+    const { archiveCodexSession } = await import('../src/codex-app-server.js');
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-app-archive-'));
+    tempDirs.push(rootDir);
+
+    const codexHome = path.join(rootDir, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    const tid = '01a21e09-b1ba-7081-a3bb-5a0ded355e01';
+    const archivedPath = path.join(codexHome, 'archived_sessions', `rollout-${tid}.jsonl`);
+    const activePath = path.join(codexHome, 'sessions', '2026', '11', '30', `rollout-${tid}.jsonl`);
+
+    const fakeAppServer = path.join(rootDir, 'fake-app-archive.mjs');
+    fs.writeFileSync(
+      fakeAppServer,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'thread/archive') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params.threadId, path: ${JSON.stringify(archivedPath)} } } }));
+  } else if (msg.method === 'thread/unarchive') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params.threadId, path: ${JSON.stringify(activePath)} } } }));
+  }
+});
+`,
+      'utf8',
+    );
+
+    const archivedRes = await archiveCodexSession({ threadId: tid }, codexHome, fakeAppServer);
+    expect(archivedRes.threadId).toBe(tid);
+    expect(archivedRes.action).toBe('archive');
+    expect(archivedRes.archived).toBe(true);
+    expect(archivedRes.attempts).toBe(1);
+    expect(archivedRes.rolloutFile).toBe(archivedPath);
+
+    const unarchivedRes = await archiveCodexSession({ threadId: tid, unarchive: true }, codexHome, fakeAppServer);
+    expect(unarchivedRes.threadId).toBe(tid);
+    expect(unarchivedRes.action).toBe('unarchive');
+    expect(unarchivedRes.archived).toBe(false);
+    expect(unarchivedRes.attempts).toBe(1);
+    expect(unarchivedRes.rolloutFile).toBe(activePath);
+  });
+
+  it('遇到 Windows 瞬态文件锁错误时自动重试并成功；持续被占用时抛出桌面提示错误', async () => {
+    const { archiveCodexSession } = await import('../src/codex-app-server.js');
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-app-archive-retry-'));
+    tempDirs.push(rootDir);
+
+    const codexHome = path.join(rootDir, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    const countFile = path.join(rootDir, 'attempts.txt');
+    const tid = '01a21e09-b1ba-7081-a3bb-5a0ded355e02';
+
+    const fakeFlaky = path.join(rootDir, 'fake-app-flaky.mjs');
+    fs.writeFileSync(
+      fakeFlaky,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const countFile = ${JSON.stringify(countFile)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'thread/archive') {
+    const prev = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0;
+    const next = prev + 1;
+    fs.writeFileSync(countFile, String(next), 'utf8');
+    if (next < 2) {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'os error 32: sharing violation' } }));
+    } else {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+    }
+  }
+});
+`,
+      'utf8',
+    );
+
+    const retryOk = await archiveCodexSession({ threadId: tid }, codexHome, fakeFlaky);
+    expect(retryOk.archived).toBe(true);
+    expect(retryOk.attempts).toBe(2);
+
+    const fakeAlwaysLocked = path.join(rootDir, 'fake-app-locked.mjs');
+    fs.writeFileSync(
+      fakeAlwaysLocked,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'thread/archive') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'being used by another process' } }));
+  }
+});
+`,
+      'utf8',
+    );
+
+    await expect(archiveCodexSession({ threadId: tid }, codexHome, fakeAlwaysLocked)).rejects.toThrow('Codex Desktop');
+  });
+});

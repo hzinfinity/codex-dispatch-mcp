@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createDesktopVisibleSession } from './codex-app-server.js';
+import { archiveCodexSession, createDesktopVisibleSession } from './codex-app-server.js';
 import { createCodexSession, startExecResume } from './codex-exec-bridge.js';
 import { enqueueCodexMessage } from './codex-queue.js';
 import { watchRolloutCompletion } from './rollout-watcher.js';
 import { listSessions, locateRolloutFile } from './session-locator.js';
 import type {
+  ArchiveSessionOptions,
+  ArchiveSessionResult,
   BridgeConfig,
   CreateSessionOptions,
   CreateSessionResult,
@@ -41,6 +43,17 @@ export type SessionCreatorFn = (
   customCodexBin?: string,
 ) => Promise<CreateSessionResult>;
 export type ExecResumeStarterFn = (options: ExecResumeOptions, customCodexBin?: string) => ExecResumeHandle;
+export type SessionArchiverFn = (
+  options: { threadId: string; unarchive?: boolean; timeoutSec?: number; configOverrides?: string[] },
+  codexHome: string,
+  customCodexBin?: string,
+) => Promise<{
+  threadId: string;
+  action: 'archive' | 'unarchive';
+  archived: boolean;
+  attempts: number;
+  rolloutFile?: string;
+}>;
 
 interface SessionRuntimeMeta {
   preferredTransport?: 'queue' | 'exec_resume';
@@ -238,6 +251,7 @@ export class SessionBridgeManager {
     private readonly watcherFn: RolloutWatcherFn = watchRolloutCompletion,
     sessionCreator?: SessionCreatorFn,
     private readonly execResumeStarter: ExecResumeStarterFn = startExecResume,
+    private readonly sessionArchiver: SessionArchiverFn = archiveCodexSession,
   ) {
     this.effectiveCreator =
       sessionCreator ??
@@ -294,6 +308,64 @@ export class SessionBridgeManager {
     return {
       ...created,
       bound,
+    };
+  }
+
+  /**
+   * 通过官方 app-server `thread/archive` / `thread/unarchive` 归档或恢复指定 Codex 会话（不读写 SQLite）；
+   * 归档前自动取消并释放该会话在本 MCP 内的活跃监听句柄与子进程，命中默认绑定时同步解绑。
+   */
+  async archiveSession(input: ArchiveSessionOptions = {}): Promise<ArchiveSessionResult> {
+    if (this.shuttingDown) {
+      throw new Error('MCP 服务正在关闭，无法执行会话归档。');
+    }
+
+    const threadId = this.resolveTargetThreadId(input.threadId);
+    const unarchive = input.unarchive === true;
+    const cancelledWatchIds: string[] = [];
+
+    if (!unarchive) {
+      for (const entry of this.watches.values()) {
+        if (entry.threadId === threadId && !TERMINAL_STATUSES.has(entry.status)) {
+          await this.cancelWatch(entry.watchId);
+          cancelledWatchIds.push(entry.watchId);
+        }
+      }
+    }
+
+    const res = await this.sessionArchiver(
+      {
+        threadId,
+        unarchive,
+        timeoutSec: input.timeoutSec,
+        configOverrides: input.configOverrides,
+      },
+      this.config.codexHome,
+      this.config.codexBin,
+    );
+
+    let unboundDefault = false;
+    if (res.archived) {
+      if (this.defaultThreadId === threadId) {
+        this.defaultThreadId = undefined;
+        unboundDefault = true;
+      }
+      this.sessionMeta.delete(threadId);
+    }
+
+    const hint = res.archived
+      ? 'Codex 会话已归档；如需同步归档 Antigravity 会话，请调用 ConversationService/UpdateConversation({"annotations": {"archived": true}})。'
+      : 'Codex 会话已从 archived_sessions 恢复为活跃状态。';
+
+    return {
+      threadId: res.threadId,
+      action: res.action,
+      archived: res.archived,
+      cancelledWatchIds,
+      unboundDefault,
+      attempts: res.attempts,
+      ...(res.rolloutFile ? { rolloutFile: res.rolloutFile } : {}),
+      hint,
     };
   }
 

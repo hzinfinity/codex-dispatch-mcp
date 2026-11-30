@@ -258,3 +258,30 @@ export interface RolloutWatchOptions {
   signal?: AbortSignal;
   onEvent?: (event: ParsedRolloutEvent) => void;
 }
+
+/**
+ * 归档或取消归档 Codex 会话的入参
+ */
+export interface ArchiveSessionOptions {
+  threadId?: string;
+  /** 设为 true 时调用 thread/unarchive 取消归档恢复会话（默认 false） */
+  unarchive?: boolean;
+  /** JSON-RPC 归档超时秒数（默认 30 秒） */
+  timeoutSec?: number;
+  /** 可选 -c key=value 配置覆盖项 */
+  configOverrides?: string[];
+}
+
+/**
+ * 归档或取消归档 Codex 会话的返回结果
+ */
+export interface ArchiveSessionResult {
+  threadId: string;
+  action: 'archive' | 'unarchive';
+  archived: boolean;
+  cancelledWatchIds: string[];
+  unboundDefault: boolean;
+  attempts: number;
+  rolloutFile?: string;
+  hint?: string;
+}

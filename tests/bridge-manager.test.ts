@@ -468,4 +468,63 @@ describe('SessionBridgeManager', () => {
     expect(manager.listWatches().desktopLockHolderWatchId).toBeUndefined();
     expect(manager.listWatches().desktopQueueLength).toBe(0);
   });
+
+  it('archiveSession 归档前自动取消活跃监听并解绑默认会话，支持 unarchive 恢复', async () => {
+    const { config, threadA, threadB } = createMultiSessionTestEnv();
+    const calls: Array<{ threadId: string; unarchive?: boolean }> = [];
+    let cancelledChild = false;
+
+    const manager = new SessionBridgeManager(
+      config,
+      async () => {
+        throw new Error('不应走 queue');
+      },
+      undefined,
+      undefined,
+      (): ExecResumeHandle => ({
+        pid: 62001,
+        completion: new Promise(() => {}),
+        cancel: async () => {
+          cancelledChild = true;
+        },
+      }),
+      async (opts) => {
+        calls.push({ threadId: opts.threadId, unarchive: opts.unarchive });
+        return {
+          threadId: opts.threadId,
+          action: opts.unarchive ? 'unarchive' : 'archive',
+          archived: !opts.unarchive,
+          attempts: 1,
+        };
+      },
+    );
+
+    manager.bindSession(threadA);
+    const activeWatch = await manager.sendAndWatch({
+      threadId: threadA,
+      message: 'long-running',
+      transport: 'exec_resume',
+    });
+    expect(manager.listWatches().watchingCount).toBe(1);
+
+    const archiveRes = await manager.archiveSession();
+    expect(archiveRes.threadId).toBe(threadA);
+    expect(archiveRes.action).toBe('archive');
+    expect(archiveRes.archived).toBe(true);
+    expect(archiveRes.cancelledWatchIds).toEqual([activeWatch.watchId]);
+    expect(archiveRes.unboundDefault).toBe(true);
+    expect(cancelledChild).toBe(true);
+    expect(manager.listWatches().watchingCount).toBe(0);
+    expect(manager.bindSession().bound).toBe(false);
+
+    const unarchiveRes = await manager.archiveSession({ threadId: threadB, unarchive: true });
+    expect(unarchiveRes.threadId).toBe(threadB);
+    expect(unarchiveRes.action).toBe('unarchive');
+    expect(unarchiveRes.archived).toBe(false);
+    expect(unarchiveRes.cancelledWatchIds).toEqual([]);
+    expect(calls).toEqual([
+      { threadId: threadA, unarchive: false },
+      { threadId: threadB, unarchive: true },
+    ]);
+  });
 });

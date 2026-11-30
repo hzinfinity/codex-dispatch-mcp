@@ -21,7 +21,11 @@ const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时
 三、静默 Computer Use 与外部浏览器协作：
 1. 为实现完全静默协作（不抢窗口焦点），推荐在配置中设置 CODEX_MCP_DEFAULT_TRANSPORT=exec_resume，避免落入缺少桌面运行时环境的后台 daemon。
 2. 当任务需要操作物理桌面鼠标/键盘（Computer Use）时，在 codex_ask / codex_queue_send 中传入 exclusive_desktop=true，MCP 将自动按 FIFO 串行排队防冲突；普通编码与外部浏览器任务保持 false 并发运行。
-3. 浏览器类任务请在指令中引导 Codex 使用外部浏览器（如本机 Chrome CDP / cdp-desktop / Playwright / agent-browser），不要依赖桌面客户端内置浏览器。`;
+3. 浏览器类任务请在指令中引导 Codex 使用外部浏览器（如本机 Chrome CDP / cdp-desktop / Playwright / agent-browser），不要依赖桌面客户端内置浏览器。
+
+四、双侧自动归档收口：
+1. 协同任务全部完成且已验收后，由主控调用 codex_archive_session(thread_id) 通过官方 app-server thread/archive 接口归档 Codex 会话（会自动释放本地监听与子进程句柄，不触碰 SQLite）。
+2. 严禁让 Codex 在自身仍在执行的回合内归档自己；配合 Antigravity 的 ConversationService/UpdateConversation({"archived": true}) 即可完成双侧自动归档。`;
 
 /**
  * 统一格式化 MCP 文本返回载荷
@@ -45,7 +49,7 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
   const server = new McpServer(
     {
       name: 'codex-dispatch-mcp',
-      version: '0.7.0',
+      version: '0.8.0',
     },
     {
       instructions: SERVER_INSTRUCTIONS,
@@ -382,6 +386,38 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
       try {
         const outcome = await manager.cancelWatch(args.watch_id);
         return jsonTextResult(outcome);
+      } catch (err) {
+        return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'codex_archive_session',
+    {
+      title: '归档或恢复 Codex 会话',
+      description:
+        '通过官方 codex app-server --stdio 的 thread/archive / thread/unarchive JSON-RPC 归档或恢复指定 Codex 会话（不触碰 SQLite）。归档前会自动取消该会话在本 MCP 内的活跃监听与子进程并解绑默认会话，可配合 Antigravity ConversationService 实现双侧自动归档。',
+      inputSchema: {
+        thread_id: z.string().optional().describe('目标 Codex 会话 Thread ID（已绑定默认会话时可省略）'),
+        unarchive: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('设为 true 时调用 thread/unarchive 取消归档恢复会话（默认 false）'),
+        timeout_sec: z.number().int().positive().max(300).optional().describe('归档 JSON-RPC 超时秒数（默认 30 秒）'),
+        config_overrides: z.array(z.string()).optional().describe('可选 -c key=value 配置覆盖项'),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await manager.archiveSession({
+          threadId: args.thread_id,
+          unarchive: args.unarchive,
+          timeoutSec: args.timeout_sec,
+          configOverrides: args.config_overrides,
+        });
+        return jsonTextResult(result);
       } catch (err) {
         return jsonTextResult({ error: err instanceof Error ? err.message : String(err) }, true);
       }
