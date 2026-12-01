@@ -201,6 +201,11 @@ export interface ExecResumeHandle {
 }
 
 /**
+ * 物理桌面键鼠独占锁状态
+ */
+export type DesktopLockState = 'none' | 'queued' | 'held' | 'released';
+
+/**
  * 文件监听状态
  */
 export type WatchStatus = 'watching' | 'completed' | 'aborted' | 'timeout' | 'cancelled' | 'error';
@@ -216,6 +221,10 @@ export interface WatchCompletionResult {
   transportUsed?: 'queue' | 'exec_resume';
   /** 若 codex queue --resume 曾产生唤醒失败告警，透出以便诊断 */
   resumeWarning?: string;
+  /** 是否启用物理桌面键鼠独占锁 */
+  exclusiveDesktop?: boolean;
+  /** 物理桌面键鼠独占锁状态 */
+  desktopLockState?: DesktopLockState;
   turnId?: string;
   rootTurnId?: string;
   lastAgentMessage?: string;
@@ -248,4 +257,31 @@ export interface RolloutWatchOptions {
   timeoutSec: number;
   signal?: AbortSignal;
   onEvent?: (event: ParsedRolloutEvent) => void;
+}
+
+/**
+ * 归档或取消归档 Codex 会话的入参
+ */
+export interface ArchiveSessionOptions {
+  threadId?: string;
+  /** 设为 true 时调用 thread/unarchive 取消归档恢复会话（默认 false） */
+  unarchive?: boolean;
+  /** JSON-RPC 归档超时秒数（默认 30 秒） */
+  timeoutSec?: number;
+  /** 可选 -c key=value 配置覆盖项 */
+  configOverrides?: string[];
+}
+
+/**
+ * 归档或取消归档 Codex 会话的返回结果
+ */
+export interface ArchiveSessionResult {
+  threadId: string;
+  action: 'archive' | 'unarchive';
+  archived: boolean;
+  cancelledWatchIds: string[];
+  unboundDefault: boolean;
+  attempts: number;
+  rolloutFile?: string;
+  hint?: string;
 }

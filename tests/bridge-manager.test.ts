@@ -286,6 +286,7 @@ describe('SessionBridgeManager', () => {
           },
         };
       },
+      undefined,
       async (threadId, name, cwd) => {
         autoRenamedCalls.push({ threadId, name, cwd });
       },
@@ -313,5 +314,226 @@ describe('SessionBridgeManager', () => {
     const cancelOut = await manager.cancelWatch(hangSent.watchId);
     expect(cancelOut.status).toBe('cancelled');
     expect(cancelledPid).toBe(true);
+  });
+
+  it('exclusiveDesktop=true 按 FIFO 串行排队，且不影响普通并发任务', async () => {
+    const { config, threadA, threadB, rolloutA, rolloutB } = createMultiSessionTestEnv();
+    const events: string[] = [];
+
+    const manager = new SessionBridgeManager(
+      config,
+      async () => {
+        throw new Error('不应走 queue');
+      },
+      undefined,
+      undefined,
+      (execOpts): ExecResumeHandle => {
+        events.push(`${execOpts.message}:start`);
+        const isA = execOpts.threadId === threadA;
+        const targetRollout = isA ? rolloutA : rolloutB;
+        const delayMs = execOpts.message === 'task1' ? 140 : 40;
+        setTimeout(() => {
+          events.push(`${execOpts.message}:end`);
+          appendTurnComplete(targetRollout, `t-${execOpts.message}`, `done:${execOpts.message}`, 5);
+        }, delayMs);
+        return {
+          pid: 60001,
+          completion: new Promise((resolve) => {
+            setTimeout(() => resolve({ exitCode: 0, signal: null, stderr: '' }), delayMs + 40);
+          }),
+          cancel: async () => {},
+        };
+      },
+    );
+
+    const task1 = await manager.sendAndWatch({
+      threadId: threadA,
+      message: 'task1',
+      transport: 'exec_resume',
+      exclusiveDesktop: true,
+    });
+    expect(task1.exclusiveDesktop).toBe(true);
+    expect(task1.desktopLockState).toBe('held');
+    expect(task1.desktopQueuePosition).toBe(0);
+
+    const task2 = await manager.sendAndWatch({
+      threadId: threadB,
+      message: 'task2',
+      transport: 'exec_resume',
+      exclusiveDesktop: true,
+    });
+    expect(task2.exclusiveDesktop).toBe(true);
+    expect(task2.desktopLockState).toBe('queued');
+    expect(task2.desktopQueuePosition).toBe(1);
+
+    // 普通非独占任务不应被阻塞，可立即并发执行并先完成
+    const normalTask = await manager.sendAndWatch({
+      threadId: threadB,
+      message: 'normalTask',
+      transport: 'exec_resume',
+      exclusiveDesktop: false,
+    });
+    expect(normalTask.exclusiveDesktop).toBe(false);
+    expect(normalTask.desktopLockState).toBe('none');
+
+    const listDuring = manager.listWatches();
+    expect(listDuring.desktopLockHolderWatchId).toBe(task1.watchId);
+    expect(listDuring.desktopQueueLength).toBe(1);
+
+    const [res1, res2, resNormal] = await Promise.all([
+      manager.waitReply({ watchId: task1.watchId, waitWindowSec: 5 }),
+      manager.waitReply({ watchId: task2.watchId, waitWindowSec: 5 }),
+      manager.waitReply({ watchId: normalTask.watchId, waitWindowSec: 5 }),
+    ]);
+
+    expect(res1.status).toBe('completed');
+    expect(res1.desktopLockState).toBe('released');
+    expect(res2.status).toBe('completed');
+    expect(res2.desktopLockState).toBe('released');
+    expect(resNormal.status).toBe('completed');
+
+    // task2 必须在 task1 结束后才启动；normalTask 在 task1 结束前即可完成
+    expect(events.indexOf('task1:start')).toBe(0);
+    expect(events.indexOf('normalTask:start')).toBe(1);
+    expect(events.indexOf('task1:end')).toBeLessThan(events.indexOf('task2:start'));
+
+    const listAfter = manager.listWatches();
+    expect(listAfter.desktopLockHolderWatchId).toBeUndefined();
+    expect(listAfter.desktopQueueLength).toBe(0);
+  });
+
+  it('exclusiveDesktop 排队中取消与持锁任务报错均能正确释放锁并推进后续任务', async () => {
+    const { config, threadA, threadB, rolloutA, rolloutB } = createMultiSessionTestEnv();
+    const started: string[] = [];
+
+    const manager = new SessionBridgeManager(
+      config,
+      async () => {
+        throw new Error('不应走 queue');
+      },
+      undefined,
+      undefined,
+      (execOpts): ExecResumeHandle => {
+        started.push(execOpts.message);
+        if (execOpts.message === 'failTask1') {
+          return {
+            pid: 61001,
+            completion: new Promise((resolve) => {
+              setTimeout(() => resolve({ exitCode: 1, signal: null, stderr: 'cua failed' }), 50);
+            }),
+            cancel: async () => {},
+          };
+        }
+        const target = execOpts.threadId === threadA ? rolloutA : rolloutB;
+        appendTurnComplete(target, `t-${execOpts.message}`, `ok:${execOpts.message}`, 40);
+        return {
+          pid: 61002,
+          completion: new Promise((resolve) => {
+            setTimeout(() => resolve({ exitCode: 0, signal: null, stderr: '' }), 80);
+          }),
+          cancel: async () => {},
+        };
+      },
+    );
+
+    const t1 = await manager.sendAndWatch({
+      threadId: threadA,
+      message: 'failTask1',
+      transport: 'exec_resume',
+      exclusiveDesktop: true,
+    });
+    const t2Cancel = await manager.sendAndWatch({
+      threadId: threadB,
+      message: 'cancelInQueue',
+      transport: 'exec_resume',
+      exclusiveDesktop: true,
+    });
+    const t3 = await manager.sendAndWatch({
+      threadId: threadB,
+      message: 'task3',
+      transport: 'exec_resume',
+      exclusiveDesktop: true,
+    });
+
+    expect(t2Cancel.desktopLockState).toBe('queued');
+    expect(t3.desktopQueuePosition).toBe(2);
+
+    const cancelOut = await manager.cancelWatch(t2Cancel.watchId);
+    expect(cancelOut.status).toBe('cancelled');
+    expect(cancelOut.changed).toBe(true);
+
+    const [r1, r2, r3] = await Promise.all([
+      manager.waitReply({ watchId: t1.watchId, waitWindowSec: 5 }),
+      manager.waitReply({ watchId: t2Cancel.watchId, waitWindowSec: 5 }),
+      manager.waitReply({ watchId: t3.watchId, waitWindowSec: 5 }),
+    ]);
+
+    expect(r1.status).toBe('error');
+    expect(r1.desktopLockState).toBe('released');
+    expect(r2.status).toBe('cancelled');
+    expect(r3.status).toBe('completed');
+    expect(r3.lastAgentMessage).toBe('ok:task3');
+    expect(started).toEqual(['failTask1', 'task3']);
+    expect(manager.listWatches().desktopLockHolderWatchId).toBeUndefined();
+    expect(manager.listWatches().desktopQueueLength).toBe(0);
+  });
+
+  it('archiveSession 归档前自动取消活跃监听并解绑默认会话，支持 unarchive 恢复', async () => {
+    const { config, threadA, threadB } = createMultiSessionTestEnv();
+    const calls: Array<{ threadId: string; unarchive?: boolean }> = [];
+    let cancelledChild = false;
+
+    const manager = new SessionBridgeManager(
+      config,
+      async () => {
+        throw new Error('不应走 queue');
+      },
+      undefined,
+      undefined,
+      (): ExecResumeHandle => ({
+        pid: 62001,
+        completion: new Promise(() => {}),
+        cancel: async () => {
+          cancelledChild = true;
+        },
+      }),
+      async (opts) => {
+        calls.push({ threadId: opts.threadId, unarchive: opts.unarchive });
+        return {
+          threadId: opts.threadId,
+          action: opts.unarchive ? 'unarchive' : 'archive',
+          archived: !opts.unarchive,
+          attempts: 1,
+        };
+      },
+    );
+
+    manager.bindSession(threadA);
+    const activeWatch = await manager.sendAndWatch({
+      threadId: threadA,
+      message: 'long-running',
+      transport: 'exec_resume',
+    });
+    expect(manager.listWatches().watchingCount).toBe(1);
+
+    const archiveRes = await manager.archiveSession();
+    expect(archiveRes.threadId).toBe(threadA);
+    expect(archiveRes.action).toBe('archive');
+    expect(archiveRes.archived).toBe(true);
+    expect(archiveRes.cancelledWatchIds).toEqual([activeWatch.watchId]);
+    expect(archiveRes.unboundDefault).toBe(true);
+    expect(cancelledChild).toBe(true);
+    expect(manager.listWatches().watchingCount).toBe(0);
+    expect(manager.bindSession().bound).toBe(false);
+
+    const unarchiveRes = await manager.archiveSession({ threadId: threadB, unarchive: true });
+    expect(unarchiveRes.threadId).toBe(threadB);
+    expect(unarchiveRes.action).toBe('unarchive');
+    expect(unarchiveRes.archived).toBe(false);
+    expect(unarchiveRes.cancelledWatchIds).toEqual([]);
+    expect(calls).toEqual([
+      { threadId: threadA, unarchive: false },
+      { threadId: threadB, unarchive: true },
+    ]);
   });
 });

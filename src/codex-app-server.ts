@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { killProcessTree, resolveCodexCommand } from './codex-binary.js';
 import { buildDesktopVisibilityHint, detectDesktopProjectRoot, locateRolloutFile } from './session-locator.js';
-import type { CreateSessionOptions, CreateSessionResult } from './types.js';
+import type { ArchiveSessionOptions, CreateSessionOptions, CreateSessionResult } from './types.js';
 
 const DEFAULT_INIT_PROMPT = 'Session initialized. Reply with READY only.';
 const DEFAULT_CREATE_TIMEOUT_SEC = 90;
 const DEFAULT_RENAME_TIMEOUT_SEC = 15;
+const DEFAULT_ARCHIVE_TIMEOUT_SEC = 30;
+const MAX_ARCHIVE_ATTEMPTS = 3;
 const MAX_STDERR_TAIL = 4096;
 const DEFAULT_TITLE_MAX_LEN = 40;
 
@@ -628,4 +630,253 @@ export async function setCodexThreadName(
       },
     });
   });
+}
+
+function isTransientFileLockError(message: string): boolean {
+  return /(sharing violation|being used by another process|os error 32|os error 5|\bebusy\b|\beperm\b|locked|resource busy)/i.test(
+    message,
+  );
+}
+
+function isActiveOccupationError(message: string): boolean {
+  return (
+    isTransientFileLockError(message) ||
+    /(already active|currently running|in progress|subscribed|loaded|active turn)/i.test(message)
+  );
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+async function runSingleArchiveRpc(params: {
+  threadId: string;
+  method: 'thread/archive' | 'thread/unarchive';
+  codexHome: string;
+  timeoutSec: number;
+  configOverrides?: string[];
+  customCodexBin?: string;
+}): Promise<{ rolloutFile?: string }> {
+  const { threadId, method, codexHome, timeoutSec, configOverrides, customCodexBin } = params;
+  const resolvedBin = resolveCodexCommand(customCodexBin);
+  const args: string[] = ['app-server', '--stdio'];
+  if (configOverrides?.length) {
+    for (const item of configOverrides) {
+      args.push('-c', item);
+    }
+  }
+
+  return new Promise<{ rolloutFile?: string }>((resolve, reject) => {
+    const child = spawn(resolvedBin.command, [...resolvedBin.prefixArgs, ...args], {
+      cwd: codexHome,
+      env: { ...process.env, CODEX_HOME: codexHome },
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+
+    let lineBuf = '';
+    let stderrTail = '';
+    let settled = false;
+
+    const sendRpc = (payload: Record<string, unknown>) => {
+      if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        return;
+      }
+      child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+    };
+
+    const cleanupAndFinish = (fn: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        }
+      } catch {
+        // 忽略关闭 stdin 异常
+      }
+      if (child.pid) {
+        void killProcessTree(child.pid).finally(fn);
+      } else {
+        fn();
+      }
+    };
+
+    const fail = (message: string) => {
+      cleanupAndFinish(() => reject(new Error(message)));
+    };
+
+    const timer = setTimeout(() => {
+      fail(`调用 ${method} 超时（超过 ${timeoutSec} 秒）。`);
+    }, timeoutSec * 1000);
+    timer.unref?.();
+
+    const handleMessage = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) {
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const id = msg.id;
+      const errObj = msg.error && typeof msg.error === 'object' ? (msg.error as Record<string, unknown>) : undefined;
+
+      if (id === 1) {
+        if (errObj) {
+          fail(`app-server initialize 失败：${String(errObj.message ?? JSON.stringify(errObj))}`);
+          return;
+        }
+        sendRpc({ jsonrpc: '2.0', method: 'initialized' });
+        sendRpc({
+          jsonrpc: '2.0',
+          id: 2,
+          method,
+          params: { threadId },
+        });
+        return;
+      }
+
+      if (id === 2) {
+        if (errObj) {
+          fail(`${method} 失败：${String(errObj.message ?? JSON.stringify(errObj))}`);
+          return;
+        }
+        const result = msg.result && typeof msg.result === 'object' ? (msg.result as Record<string, unknown>) : undefined;
+        const thread =
+          result?.thread && typeof result.thread === 'object' ? (result.thread as Record<string, unknown>) : undefined;
+        const rolloutFile = typeof thread?.path === 'string' && thread.path.trim() ? thread.path.trim() : undefined;
+        cleanupAndFinish(() => resolve({ rolloutFile }));
+      }
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      lineBuf += chunk;
+      let idx = lineBuf.indexOf('\n');
+      while (idx !== -1) {
+        handleMessage(lineBuf.slice(0, idx));
+        lineBuf = lineBuf.slice(idx + 1);
+        idx = lineBuf.indexOf('\n');
+      }
+    });
+
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderrTail = appendTail(stderrTail, chunk);
+    });
+
+    child.stdin?.on('error', () => {});
+
+    child.once('error', (err) => {
+      fail(`启动 codex app-server 失败：${err.message}`);
+    });
+
+    child.once('close', (code) => {
+      if (settled) {
+        return;
+      }
+      if (lineBuf.trim()) {
+        handleMessage(lineBuf);
+      }
+      if (!settled) {
+        const detail = stderrTail.trim() || `退出码 ${code}`;
+        fail(`codex app-server 在 ${method} 完成前意外退出：${detail}`);
+      }
+    });
+
+    sendRpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        clientInfo: {
+          name: 'codex_vscode',
+          title: 'Codex Desktop',
+          version: '0.172.0',
+        },
+        capabilities: {
+          experimentalApi: true,
+        },
+      },
+    });
+  });
+}
+
+/**
+ * 通过官方 `codex app-server --stdio` 的 `thread/archive` / `thread/unarchive` JSON-RPC 归档或恢复指定 Codex 会话（不直接读写 SQLite）。
+ * 若遇到 Windows 文件锁瞬态占用，自动退避重试最多 3 次。
+ */
+export async function archiveCodexSession(
+  options: Required<Pick<ArchiveSessionOptions, 'threadId'>> & Omit<ArchiveSessionOptions, 'threadId'>,
+  rawCodexHome: string,
+  customCodexBin?: string,
+): Promise<{
+  threadId: string;
+  action: 'archive' | 'unarchive';
+  archived: boolean;
+  attempts: number;
+  rolloutFile?: string;
+}> {
+  const threadId = options.threadId.trim();
+  if (!threadId) {
+    throw new Error('thread_id 不能为空。');
+  }
+
+  const codexHome = path.resolve(rawCodexHome);
+  const unarchive = options.unarchive === true;
+  const action: 'archive' | 'unarchive' = unarchive ? 'unarchive' : 'archive';
+  const method: 'thread/archive' | 'thread/unarchive' = unarchive ? 'thread/unarchive' : 'thread/archive';
+  const timeoutSec =
+    options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : DEFAULT_ARCHIVE_TIMEOUT_SEC;
+
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= MAX_ARCHIVE_ATTEMPTS; attempt += 1) {
+    try {
+      const rpcRes = await runSingleArchiveRpc({
+        threadId,
+        method,
+        codexHome,
+        timeoutSec,
+        configOverrides: options.configOverrides,
+        customCodexBin,
+      });
+      return {
+        threadId,
+        action,
+        archived: !unarchive,
+        attempts: attempt,
+        ...(rpcRes.rolloutFile ? { rolloutFile: rpcRes.rolloutFile } : {}),
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (isTransientFileLockError(lastError.message) && attempt < MAX_ARCHIVE_ATTEMPTS) {
+        await delayMs(400 * attempt);
+        continue;
+      }
+
+      const actionLabel = unarchive ? '取消归档' : '归档';
+      if (isActiveOccupationError(lastError.message)) {
+        throw new Error(
+          `Codex 会话 ${threadId} ${actionLabel}失败（已尝试 ${attempt} 次）：${lastError.message}。若该会话当前正在 Codex Desktop 窗口打开或仍在运行回合，请先在桌面端切走该会话页签、等待回合结束，或在桌面端手动${actionLabel}。`,
+        );
+      }
+      throw new Error(`Codex 会话 ${threadId} ${actionLabel}失败：${lastError.message}`);
+    }
+  }
+
+  throw lastError ?? new Error(`Codex 会话 ${threadId} 归档失败。`);
 }

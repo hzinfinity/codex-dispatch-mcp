@@ -81,6 +81,10 @@ if (sub === 'app-server' && args[1] === '--stdio') {
         'utf8'
       );
       console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+    } else if (msg.method === 'thread/archive') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params.threadId } } }));
+    } else if (msg.method === 'thread/unarchive') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params.threadId } } }));
     } else if (msg.method === 'turn/start') {
       fs.writeFileSync(
         ${JSON.stringify(createdRolloutFile)},
@@ -202,7 +206,7 @@ if (sub === 'app-server' && args[1] === '--stdio') {
 }
 
 describe('codex-dispatch-mcp (单会话与多并发自动建槽 E2E)', () => {
-  it('通过 MCP Stdio 客户端跑通全部 9 个工具（含 codex_create_session 与 codex_watch_list）', async () => {
+  it('通过 MCP Stdio 客户端跑通全部 10 个工具（含 codex_create_session、codex_watch_list 与 codex_archive_session）', async () => {
     const { codexHome, worktreeDir, projectRoot, threadId, createdThreadId, fakeCodexPath } = setupMockCodexEnv();
     const serverEntry = path.resolve(process.cwd(), 'dist', 'index.js');
     expect(fs.existsSync(serverEntry)).toBe(true);
@@ -225,6 +229,7 @@ describe('codex-dispatch-mcp (单会话与多并发自动建槽 E2E)', () => {
       const toolsResp = await client.listTools();
       const toolNames = toolsResp.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
+        'codex_archive_session',
         'codex_ask',
         'codex_bind',
         'codex_create_session',
@@ -235,6 +240,10 @@ describe('codex-dispatch-mcp (单会话与多并发自动建槽 E2E)', () => {
         'codex_watch_list',
         'codex_watch_status',
       ]);
+      const askTool = toolsResp.tools.find((t) => t.name === 'codex_ask');
+      const queueSendTool = toolsResp.tools.find((t) => t.name === 'codex_queue_send');
+      expect(askTool?.inputSchema?.properties).toHaveProperty('exclusive_desktop');
+      expect(queueSendTool?.inputSchema?.properties).toHaveProperty('exclusive_desktop');
 
       // 1. 绑定默认会话 UUID
       const bindResp = await client.callTool({
@@ -338,6 +347,27 @@ describe('codex-dispatch-mcp (单会话与多并发自动建槽 E2E)', () => {
         arguments: { watch_id: slowData.watchId },
       });
       expect(JSON.parse((cancelResp.content[0] as { text: string }).text).status).toBe('cancelled');
+
+      // 6. 通过 codex_archive_session 归档新建会话并验证可取消归档恢复
+      const archiveResp = await client.callTool({
+        name: 'codex_archive_session',
+        arguments: { thread_id: createdThreadId },
+      });
+      expect(archiveResp.isError).not.toBe(true);
+      const archiveData = JSON.parse((archiveResp.content[0] as { text: string }).text);
+      expect(archiveData.threadId).toBe(createdThreadId);
+      expect(archiveData.action).toBe('archive');
+      expect(archiveData.archived).toBe(true);
+      expect(archiveData.attempts).toBe(1);
+
+      const unarchiveResp = await client.callTool({
+        name: 'codex_archive_session',
+        arguments: { thread_id: createdThreadId, unarchive: true },
+      });
+      expect(unarchiveResp.isError).not.toBe(true);
+      const unarchiveData = JSON.parse((unarchiveResp.content[0] as { text: string }).text);
+      expect(unarchiveData.action).toBe('unarchive');
+      expect(unarchiveData.archived).toBe(false);
     } finally {
       await client.close();
     }
