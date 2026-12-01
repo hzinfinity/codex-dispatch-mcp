@@ -236,6 +236,7 @@ describe('SessionBridgeManager', () => {
     const createdThreadId = '01a21b94-fec4-7ed2-abbf-7161b9a09999';
     const createdRollout = path.join(dayDir, `rollout-2026-11-28T00-05-00-${createdThreadId}.jsonl`);
     let cancelledPid = false;
+    const autoRenamedCalls: Array<{ threadId: string; name: string; cwd?: string }> = [];
 
     const manager = new SessionBridgeManager(
       config,
@@ -285,6 +286,9 @@ describe('SessionBridgeManager', () => {
           },
         };
       },
+      async (threadId, name, cwd) => {
+        autoRenamedCalls.push({ threadId, name, cwd });
+      },
     );
 
     const created = await manager.createSession({ cwd: workDirA });
@@ -296,8 +300,12 @@ describe('SessionBridgeManager', () => {
     expect(failedRes.status).toBe('error');
     expect(failedRes.error).toContain('boom error');
 
+    // 未命名会话首次收到真实任务时应自动触发一次补命名，第二次派单不再重复覆盖
+    expect(autoRenamedCalls).toEqual([{ threadId: createdThreadId, name: 'FAIL_NOW', cwd: workDirA }]);
+
     // 取消监听时应同步清理 exec_resume 子进程
     const hangSent = await manager.sendAndWatch({ threadId: createdThreadId, message: 'HANG' });
+    expect(autoRenamedCalls).toHaveLength(1);
     const listBefore = manager.listWatches();
     expect(listBefore.total).toBe(2);
     expect(listBefore.watchingCount).toBe(1);

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildDefaultInitPrompt, deriveSessionTitle } from './codex-app-server.js';
 import { killProcessTree, resolveCodexCommand } from './codex-binary.js';
 import { locateRolloutFile } from './session-locator.js';
 import type {
@@ -10,7 +11,6 @@ import type {
   ExecResumeOptions,
 } from './types.js';
 
-const DEFAULT_INIT_PROMPT = 'Session initialized. Reply with READY only.';
 const DEFAULT_CREATE_TIMEOUT_SEC = 90;
 const MAX_STDERR_TAIL = 4096;
 
@@ -102,7 +102,10 @@ export async function createCodexSession(
   }
   args.push('-');
 
-  const initPrompt = options.initPrompt?.trim() || DEFAULT_INIT_PROMPT;
+  const explicitName = options.name?.trim() || undefined;
+  const customInitPrompt = options.initPrompt?.trim() || undefined;
+  const sessionName = explicitName || deriveSessionTitle(customInitPrompt);
+  const initPrompt = customInitPrompt || buildDefaultInitPrompt(sessionName);
   const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : DEFAULT_CREATE_TIMEOUT_SEC;
 
   return new Promise<CreateSessionResult>((resolve, reject) => {
@@ -192,7 +195,6 @@ export async function createCodexSession(
 
       try {
         const sessionInfo = locateRolloutFile(sessionsDir, threadId);
-        const sessionName = options.name?.trim() || undefined;
         resolve({
           threadId: sessionInfo.threadId,
           ...(sessionName ? { name: sessionName } : {}),

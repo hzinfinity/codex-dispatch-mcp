@@ -1,10 +1,50 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createDesktopVisibleSession } from '../src/codex-app-server.js';
-import { buildDesktopVisibilityHint, loadSessionNameMap } from '../src/session-locator.js';
+import {
+  buildDefaultInitPrompt,
+  createDesktopVisibleSession,
+  deriveSessionTitle,
+  setCodexThreadName,
+} from '../src/codex-app-server.js';
+import {
+  buildDesktopVisibilityHint,
+  detectDesktopProjectRoot,
+  listSessions,
+  loadDesktopLocalProjects,
+  loadSessionNameMap,
+} from '../src/session-locator.js';
+
+const require = createRequire(import.meta.url);
+function createTempSqliteDb(dbPath: string, statements: string[]): boolean {
+  try {
+    const mod = require('node:sqlite') as {
+      DatabaseSync?: new (location: string) => { exec: (sql: string) => void; close: () => void };
+    };
+    if (typeof mod?.DatabaseSync === 'function') {
+      const db = new mod.DatabaseSync(dbPath);
+      try {
+        for (const sql of statements) {
+          db.exec(sql);
+        }
+      } finally {
+        db.close();
+      }
+      return true;
+    }
+  } catch {
+    // 无 node:sqlite 时尝试 sqlite3 CLI
+  }
+  try {
+    execFileSync('sqlite3', [dbPath, statements.join(';\n')], { windowsHide: true, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const tempDirs: string[] = [];
 
@@ -237,6 +277,9 @@ rl.on('line', (line) => {
       type: 'workspaceWrite',
       writableRoots: [worktreeDir],
     });
+    expect(captured.turnStart.input).toEqual([
+      { type: 'text', text: '任务初始化：Wave2 M4: gateway。请仅回复 READY。' },
+    ]);
     expect(res.cwd).toBe(worktreeDir);
     expect(res.projectCwd).toBe(projectRoot);
     expect(res.projectCwdAutoDetected).toBe(false);
@@ -333,5 +376,203 @@ rl.on('line', (line) => {
     expect(res.projectCwdAutoDetected).toBe(true);
     expect(res.writableRoots).toEqual([worktreeDir]);
     expect(res.desktopVisibilityHint).toContain('my-game-repo');
+  });
+
+  it('能够正确解析超过 8KB 的首行 session_meta（含长 base_instructions）并提取 cwd', () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-large-meta-'));
+    tempDirs.push(rootDir);
+
+    const sessionsDir = path.join(rootDir, 'sessions');
+    const dayDir = path.join(sessionsDir, '2026', '11', '29');
+    fs.mkdirSync(dayDir, { recursive: true });
+
+    const tid = '01a222fd-790b-79a1-ad96-565ffb1c5592';
+    const expectedCwd = '/tmp/example-project';
+    const rolloutFile = path.join(dayDir, `rollout-2026-11-29T00-30-00-${tid}.jsonl`);
+    const largeHeader = JSON.stringify({
+      timestamp: '2026-11-28T16:30:00.000Z',
+      type: 'session_meta',
+      payload: {
+        id: tid,
+        cwd: expectedCwd,
+        base_instructions: { text: '指令内容'.repeat(8000) },
+      },
+    });
+    expect(Buffer.byteLength(largeHeader, 'utf8')).toBeGreaterThan(24 * 1024);
+
+    fs.writeFileSync(rolloutFile, `${largeHeader}\n`, 'utf8');
+
+    const sessions = listSessions(sessionsDir, { limit: 5 });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].threadId).toBe(tid);
+    expect(sessions[0].cwd).toBe(expectedCwd);
+  });
+
+  it('优先只读解析新版 .codex-global-state.sqlite（覆盖过期 .codex-global-state.json）并自动命中 worktree 主项目', () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sqlite-proj-'));
+    tempDirs.push(rootDir);
+
+    const codexHome = path.join(rootDir, 'codex-home');
+    const mainRepo = path.join(rootDir, 'CultivationCat');
+    const worktreeDir = path.join(rootDir, 'CultivationCat-wt', 'p1-core');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(mainRepo, { recursive: true });
+
+    // 初始化主仓库并创建同级 *-wt 目录下的独立 worktree
+    execFileSync('git', ['init'], { cwd: mainRepo, windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'tester'], { cwd: mainRepo, windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'tester@example.com'], { cwd: mainRepo, windowsHide: true });
+    fs.writeFileSync(path.join(mainRepo, 'README.md'), 'init\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: mainRepo, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo, windowsHide: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'p1-core', worktreeDir], {
+      cwd: mainRepo,
+      windowsHide: true,
+    });
+
+    // 模拟过期的 .codex-global-state.json（不含新项目 CultivationCat）
+    const oldProj = path.join(rootDir, 'OldProject');
+    fs.mkdirSync(oldProj, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexHome, '.codex-global-state.json'),
+      JSON.stringify({
+        'local-projects': {
+          old1: { id: 'old1', name: 'OldProject', rootPaths: [oldProj] },
+        },
+      }),
+      'utf8',
+    );
+
+    // 写入新版 .codex-global-state.sqlite（含新项目 猫王成长记）
+    const payloadJson = JSON.stringify({
+      new1: { id: 'new1', name: '猫王成长记', rootPaths: [mainRepo] },
+    }).replace(/'/g, "''");
+    const dbReady = createTempSqliteDb(path.join(codexHome, '.codex-global-state.sqlite'), [
+      'CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+      `INSERT INTO settings (key, value) VALUES ('local-projects', '${payloadJson}')`,
+    ]);
+    expect(dbReady).toBe(true);
+
+    const projects = loadDesktopLocalProjects(codexHome);
+    expect(projects).toEqual([{ id: 'new1', name: '猫王成长记', rootPaths: [mainRepo] }]);
+
+    const detected = detectDesktopProjectRoot(codexHome, worktreeDir);
+    expect(detected.projectCwd).toBe(mainRepo);
+    expect(detected.projectName).toBe('猫王成长记');
+    expect(detected.reason).toBe('matched_git_worktree_main_repo');
+
+    const hint = buildDesktopVisibilityHint(codexHome, detected.projectCwd!);
+    expect(hint).toContain('猫王成长记');
+  });
+
+  it('无 .codex-global-state.sqlite 时可兜底读取最新 state_<N>.sqlite 的 projects + project_roots 表', () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-state-sqlite-'));
+    tempDirs.push(rootDir);
+
+    const codexHome = path.join(rootDir, 'codex-home');
+    const repoA = path.join(rootDir, 'repo-a');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(repoA, { recursive: true });
+
+    const escapedRepoA = repoA.replace(/'/g, "''");
+    const dbReady = createTempSqliteDb(path.join(codexHome, 'state_5.sqlite'), [
+      'CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL)',
+      'CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL)',
+      "INSERT INTO projects (id, name, position) VALUES ('proj-5', '新版本项目', 0)",
+      `INSERT INTO project_roots (project_id, position, path) VALUES ('proj-5', 0, '${escapedRepoA}')`,
+    ]);
+    expect(dbReady).toBe(true);
+
+    const projects = loadDesktopLocalProjects(codexHome);
+    expect(projects).toEqual([{ id: 'proj-5', name: '新版本项目', rootPaths: [repoA] }]);
+
+    const outsideDir = path.join(rootDir, 'unregistered-wt', 'branch-1');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const hint = buildDesktopVisibilityHint(codexHome, outsideDir);
+    expect(hint).toContain('切勿将临时 worktree 父目录添加为新项目');
+    expect(hint).toContain(outsideDir);
+  });
+
+  it('标题提炼与兜底命名：未传 name 时从 initPrompt 自动提炼标题，并支持通过 setCodexThreadName 独立补设标题', async () => {
+    expect(deriveSessionTitle('Session initialized. Reply with READY only.')).toBeUndefined();
+    expect(deriveSessionTitle('任务初始化：已有标题。请仅回复 READY。')).toBeUndefined();
+    expect(deriveSessionTitle('  ## 排查游戏页面长时间挂机内存占用过高问题  \n第二行细节')).toBe(
+      '排查游戏页面长时间挂机内存占用过高问题',
+    );
+    expect(deriveSessionTitle('一'.repeat(45), 10)).toBe(`${'一'.repeat(10)}…`);
+    expect(buildDefaultInitPrompt('排查内存')).toBe('任务初始化：排查内存。请仅回复 READY。');
+
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-app-title-'));
+    tempDirs.push(rootDir);
+    const codexHome = path.join(rootDir, 'codex-home');
+    const sessionsDir = path.join(codexHome, 'sessions');
+    const dayDir = path.join(sessionsDir, '2026', '12', '01');
+    const workDir = path.join(rootDir, 'repo');
+    fs.mkdirSync(dayDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const tid = '01a23100-b1ba-7081-a3bb-5a0ded355e22';
+    const rolloutFile = path.join(dayDir, `rollout-2026-12-01T16-00-00-${tid}.jsonl`);
+    const renameLogFile = path.join(rootDir, 'rename-log.json');
+    const fakeAppServer = path.join(rootDir, 'fake-app-title.mjs');
+    fs.writeFileSync(
+      fakeAppServer,
+      `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logFile = ${JSON.stringify(renameLogFile)};
+const recordRename = (params) => {
+  const arr = fs.existsSync(logFile) ? JSON.parse(fs.readFileSync(logFile, 'utf8')) : [];
+  arr.push(params);
+  fs.writeFileSync(logFile, JSON.stringify(arr), 'utf8');
+};
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'thread/start') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { thread: { id: ${JSON.stringify(tid)}, source: 'vscode', path: ${JSON.stringify(rolloutFile)} } }
+    }));
+  } else if (msg.method === 'thread/name/set') {
+    recordRename(msg.params);
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'turn/start') {
+    fs.writeFileSync(
+      ${JSON.stringify(rolloutFile)},
+      JSON.stringify({ timestamp: new Date().toISOString(), type: 'session_meta', payload: { id: ${JSON.stringify(tid)}, cwd: ${JSON.stringify(workDir)} } }) + '\\n',
+      'utf8',
+    );
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 't1' } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 't1', status: 'completed' } } }));
+  }
+});
+`,
+      'utf8',
+    );
+
+    const res = await createDesktopVisibleSession(
+      { cwd: workDir, initPrompt: '# 优化符轩绘制手感与落笔延迟\n请先仅回复 READY' },
+      sessionsDir,
+      fakeAppServer,
+    );
+    expect(res.name).toBe('优化符轩绘制手感与落笔延迟');
+
+    await setCodexThreadName(tid, '手动补设任务标题', {
+      cwd: workDir,
+      customCodexBin: fakeAppServer,
+    });
+
+    const recorded = JSON.parse(fs.readFileSync(renameLogFile, 'utf8'));
+    expect(recorded).toEqual([
+      { threadId: tid, name: '优化符轩绘制手感与落笔延迟' },
+      { threadId: tid, name: '手动补设任务标题' },
+    ]);
   });
 });

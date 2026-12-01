@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { SessionRolloutInfo } from './types.js';
 
@@ -11,7 +12,9 @@ const ROLLOUT_FILENAME_RE =
   /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:_[^.]+)?\.jsonl$/i;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HEADER_READ_BYTES = 8192;
+const HEADER_CHUNK_BYTES = 8192;
+// 新版 Codex 首行 session_meta 可能内嵌较长的 base_instructions（可达几十 KB），设上限避免扫描整个大文件
+const HEADER_MAX_BYTES = 256 * 1024;
 
 interface RawFileEntry {
   filePath: string;
@@ -22,20 +25,36 @@ interface RawFileEntry {
 }
 
 /**
- * 仅读取文件头部前 8KB 并解析首行 session_meta（避免读取几十 MB 的大文件）
+ * 增量读取文件首行 session_meta（按 8KB 分块直到首个换行符，上限 256KB，避免读取几十 MB 的大文件）
  */
 function readSessionMetaHeader(filePath: string): { threadId?: string; cwd?: string; createdAt?: string } {
   let fd: number | undefined;
   try {
     fd = fs.openSync(filePath, 'r');
-    const buffer = Buffer.allocUnsafe(HEADER_READ_BYTES);
-    const bytesRead = fs.readSync(fd, buffer, 0, HEADER_READ_BYTES, 0);
-    if (bytesRead <= 0) {
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+
+    while (totalRead < HEADER_MAX_BYTES) {
+      const toRead = Math.min(HEADER_CHUNK_BYTES, HEADER_MAX_BYTES - totalRead);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const bytesRead = fs.readSync(fd, buffer, 0, toRead, totalRead);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const slice = bytesRead === toRead ? buffer : buffer.subarray(0, bytesRead);
+      const newlineIdx = slice.indexOf(0x0a);
+      if (newlineIdx !== -1) {
+        chunks.push(slice.subarray(0, newlineIdx));
+        break;
+      }
+      chunks.push(slice);
+      totalRead += bytesRead;
+    }
+
+    if (chunks.length === 0) {
       return {};
     }
-    const text = buffer.toString('utf8', 0, bytesRead);
-    const newlineIdx = text.indexOf('\n');
-    const firstLine = (newlineIdx === -1 ? text : text.slice(0, newlineIdx)).trim();
+    const firstLine = Buffer.concat(chunks).toString('utf8').trim();
     if (!firstLine) {
       return {};
     }
@@ -103,11 +122,17 @@ export function loadSessionNameMap(codexHome: string): Map<string, string> {
 }
 
 /**
- * 归一化文件路径以便跨平台判断目录归属（Windows 下忽略大小写）
+ * 归一化文件路径以便跨平台判断目录归属（解析符号链接如 macOS /var -> /private/var，Windows 下忽略大小写）
  */
 function normalizePathForCompare(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  const trimmed = resolved.length > 3 ? resolved.replace(/[\\/]+$/, '') : resolved;
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {
+    // 路径不存在或无法解析符号链接时回退到 path.resolve 结果
+  }
+  const trimmed = canonical.length > 3 ? canonical.replace(/[\\/]+$/, '') : canonical;
   return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
 }
 
@@ -127,10 +152,202 @@ export interface DesktopLocalProject {
   rootPaths: string[];
 }
 
+interface SqliteStatementLike {
+  all: (...params: unknown[]) => unknown[];
+}
+
+interface SqliteDatabaseLike {
+  prepare: (sql: string) => SqliteStatementLike;
+  close: () => void;
+}
+
+type SqliteDatabaseCtor = new (
+  location: string,
+  options?: { readOnly?: boolean; timeout?: number },
+) => SqliteDatabaseLike;
+
+let cachedSqliteCtor: SqliteDatabaseCtor | null | undefined;
+
 /**
- * 只读解析 `$CODEX_HOME/.codex-global-state.json` 中的 `local-projects` 列表
+ * 惰性探测当前 Node 运行时是否内置 node:sqlite（Node 22.5+ / Node 24 原生提供，零额外依赖）
  */
-export function loadDesktopLocalProjects(codexHome: string): DesktopLocalProject[] {
+function getNodeSqliteCtor(): SqliteDatabaseCtor | null {
+  if (cachedSqliteCtor !== undefined) {
+    return cachedSqliteCtor;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req('node:sqlite') as { DatabaseSync?: SqliteDatabaseCtor };
+    cachedSqliteCtor = typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    cachedSqliteCtor = null;
+  }
+  return cachedSqliteCtor;
+}
+
+/**
+ * 严格只读执行 SQLite 查询：优先使用 Node 内置 node:sqlite，低版本 Node 回退到系统 sqlite3 -readonly CLI
+ */
+function querySqliteRowsReadOnly(dbPath: string, sql: string): Array<Record<string, unknown>> | undefined {
+  if (!fs.existsSync(dbPath)) {
+    return undefined;
+  }
+
+  const DatabaseSync = getNodeSqliteCtor();
+  if (DatabaseSync) {
+    let db: SqliteDatabaseLike | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+      const rows = db.prepare(sql).all();
+      return Array.isArray(rows)
+        ? rows.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'))
+        : [];
+    } catch {
+      return undefined;
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // 忽略关闭句柄异常
+        }
+      }
+    }
+  }
+
+  // Node 20 等无 node:sqlite 环境的只读兜底
+  try {
+    const raw = execFileSync('sqlite3', ['-readonly', '-json', dbPath, sql], {
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    if (!raw) {
+      return [];
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'))
+      : [];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 解析 Codex Desktop `local-projects` 键值对象为统一项目列表
+ */
+function parseLocalProjectsRecord(localProjects: unknown): DesktopLocalProject[] {
+  if (!localProjects || typeof localProjects !== 'object') {
+    return [];
+  }
+
+  const list: DesktopLocalProject[] = [];
+  for (const [key, entry] of Object.entries(localProjects as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object') {
+      continue;
+    }
+    const proj = entry as Record<string, unknown>;
+    const id = typeof proj.id === 'string' && proj.id.trim() ? proj.id.trim() : key;
+    const name = typeof proj.name === 'string' && proj.name.trim() ? proj.name.trim() : '已配置项目';
+    const rootPaths = Array.isArray(proj.rootPaths)
+      ? proj.rootPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+    if (rootPaths.length > 0) {
+      list.push({ id, name, rootPaths });
+    }
+  }
+  return list;
+}
+
+/**
+ * 1) 新版 Codex Desktop 首选：只读解析 `$CODEX_HOME/.codex-global-state.sqlite` 中 settings['local-projects']
+ */
+function loadProjectsFromGlobalStateSqlite(codexHome: string): DesktopLocalProject[] {
+  const dbPath = path.join(codexHome, '.codex-global-state.sqlite');
+  const rows = querySqliteRowsReadOnly(dbPath, "SELECT value FROM settings WHERE key = 'local-projects' LIMIT 1");
+  if (!rows || rows.length === 0) {
+    return [];
+  }
+  const rawValue = rows[0].value;
+  if (typeof rawValue !== 'string' || !rawValue.trim()) {
+    return [];
+  }
+  try {
+    return parseLocalProjectsRecord(JSON.parse(rawValue));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 2) 新版 Codex Desktop 次选：只读解析最新版本号 `$CODEX_HOME/state_<N>.sqlite` 的 projects + project_roots 表
+ */
+function loadProjectsFromStateSqlite(codexHome: string): DesktopLocalProject[] {
+  if (!fs.existsSync(codexHome)) {
+    return [];
+  }
+
+  let stateFiles: Array<{ filePath: string; version: number }> = [];
+  try {
+    const entries = fs.readdirSync(codexHome, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const match = /^state_(\d+)\.sqlite$/i.exec(entry.name);
+      if (match?.[1]) {
+        stateFiles.push({
+          filePath: path.join(codexHome, entry.name),
+          version: Number.parseInt(match[1], 10),
+        });
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  stateFiles.sort((a, b) => b.version - a.version);
+  for (const candidate of stateFiles) {
+    const rows = querySqliteRowsReadOnly(
+      candidate.filePath,
+      'SELECT p.id AS id, p.name AS name, r.path AS rootPath FROM projects p INNER JOIN project_roots r ON r.project_id = p.id ORDER BY p.position ASC, r.position ASC',
+    );
+    if (!rows || rows.length === 0) {
+      continue;
+    }
+
+    const grouped = new Map<string, DesktopLocalProject>();
+    for (const row of rows) {
+      const id = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : '';
+      const name = typeof row.name === 'string' && row.name.trim() ? row.name.trim() : '已配置项目';
+      const rootPath = typeof row.rootPath === 'string' ? row.rootPath.trim() : '';
+      if (!id || !rootPath) {
+        continue;
+      }
+      const existing = grouped.get(id);
+      if (existing) {
+        if (!existing.rootPaths.includes(rootPath)) {
+          existing.rootPaths.push(rootPath);
+        }
+      } else {
+        grouped.set(id, { id, name, rootPaths: [rootPath] });
+      }
+    }
+
+    if (grouped.size > 0) {
+      return Array.from(grouped.values());
+    }
+  }
+
+  return [];
+}
+
+/**
+ * 3) 旧版 Codex Desktop 兜底：只读解析 `$CODEX_HOME/.codex-global-state.json` 中的 `local-projects`
+ */
+function loadProjectsFromGlobalStateJson(codexHome: string): DesktopLocalProject[] {
   const statePath = path.join(codexHome, '.codex-global-state.json');
   if (!fs.existsSync(statePath)) {
     return [];
@@ -139,33 +356,28 @@ export function loadDesktopLocalProjects(codexHome: string): DesktopLocalProject
   try {
     const raw = fs.readFileSync(statePath, 'utf8');
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const localProjects =
-      parsed['local-projects'] && typeof parsed['local-projects'] === 'object'
-        ? (parsed['local-projects'] as Record<string, unknown>)
-        : undefined;
-    if (!localProjects) {
-      return [];
-    }
-
-    const list: DesktopLocalProject[] = [];
-    for (const [key, entry] of Object.entries(localProjects)) {
-      if (!entry || typeof entry !== 'object') {
-        continue;
-      }
-      const proj = entry as Record<string, unknown>;
-      const id = typeof proj.id === 'string' && proj.id.trim() ? proj.id.trim() : key;
-      const name = typeof proj.name === 'string' && proj.name.trim() ? proj.name.trim() : '已配置项目';
-      const rootPaths = Array.isArray(proj.rootPaths)
-        ? proj.rootPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        : [];
-      if (rootPaths.length > 0) {
-        list.push({ id, name, rootPaths });
-      }
-    }
-    return list;
+    return parseLocalProjectsRecord(parsed['local-projects']);
   } catch {
     return [];
   }
+}
+
+/**
+ * 只读加载 Codex Desktop 已注册项目列表（严禁写入任何桌面私有状态）：
+ * 优先读取新版 `.codex-global-state.sqlite` 与 `state_*.sqlite`，无结果时兼容回退旧版 `.codex-global-state.json`
+ */
+export function loadDesktopLocalProjects(codexHome: string): DesktopLocalProject[] {
+  const fromGlobalSqlite = loadProjectsFromGlobalStateSqlite(codexHome);
+  if (fromGlobalSqlite.length > 0) {
+    return fromGlobalSqlite;
+  }
+
+  const fromStateSqlite = loadProjectsFromStateSqlite(codexHome);
+  if (fromStateSqlite.length > 0) {
+    return fromStateSqlite;
+  }
+
+  return loadProjectsFromGlobalStateJson(codexHome);
 }
 
 /**
@@ -256,14 +468,14 @@ export function detectDesktopProjectRoot(
 }
 
 /**
- * 只读检查 `$CODEX_HOME/.codex-global-state.json` 中的 `local-projects`，
+ * 只读检查 Codex Desktop 已注册项目列表（兼容新版 SQLite 与旧版 JSON），
  * 生成 Codex Desktop 侧边栏分组归属提示（绝不修改或写入桌面私有状态）
  */
 export function buildDesktopVisibilityHint(codexHome: string, cwd: string): string {
   const resolvedCwd = path.resolve(cwd);
   const projects = loadDesktopLocalProjects(codexHome);
   if (projects.length === 0) {
-    return `已以 source=vscode 创建并在 Codex Desktop 会话列表中可见；若未在左侧某个项目分组中看到，可在 codex_create_session 传入 project_cwd 或在 Desktop 添加目录 ${path.dirname(resolvedCwd)}。`;
+    return `已以 source=vscode 创建并在 Codex Desktop 会话列表中可见；若未在左侧某个项目分组中看到，可在 codex_create_session 显式传入已在 Desktop 注册的主项目根 project_cwd，或在 Desktop 中添加目录 ${resolvedCwd}。`;
   }
 
   const matched = findBestDesktopProjectMatch(resolvedCwd, projects);
@@ -271,7 +483,7 @@ export function buildDesktopVisibilityHint(codexHome: string, cwd: string): stri
     return `已以 source=vscode 创建，将显示在 Codex Desktop 项目「${matched.projectName}」分组下。`;
   }
 
-  return `已以 source=vscode 创建并在 Codex Desktop 会话列表中可见；因工作目录 (${resolvedCwd}) 尚未匹配到 Desktop 左侧项目列表，如需按项目分组围观，可传入已注册的 project_cwd 或在 Desktop 中添加目录 ${path.dirname(resolvedCwd)}。`;
+  return `已以 source=vscode 创建并在 Codex Desktop 会话列表中可见；因工作目录 (${resolvedCwd}) 尚未匹配到 Desktop 左侧项目列表，如需归入已有项目分组，请显式传入主仓库目录作为 project_cwd（切勿将临时 worktree 父目录添加为新项目）；若它本身是独立项目，可在 Desktop 中添加目录 ${resolvedCwd}。`;
 }
 
 /**

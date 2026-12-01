@@ -8,13 +8,16 @@ const WatchStatusEnum = z.enum(['watching', 'completed', 'aborted', 'timeout', '
 
 const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时支持「单会话精简协作」与「多分支 1:1:1 真并发编排」）：
 
-一、单会话协作（最省事）：
+一、常规开发与单会话协作（默认首选，严禁无故创建额外 worktree / *-wt 目录）：
 1. 收到用户给的 Codex Thread UUID 后，调用 codex_bind(thread_id) 绑定默认会话，后续派单可省去 thread_id。
-2. 每次派发清晰子任务调用 codex_ask，并在指令末尾要求 Codex 总结改动文件、验证结果与风险点。
-3. 长任务续航：若 codex_ask / codex_wait_reply 返回 status="watching"，代表后台原生 fs.watch 仍在运行，直接用返回的 watch_id 再次调用 codex_wait_reply 接力续等，严禁自行轮询或 sleep。
+2. 如需在当前项目新建会话且无需多分支同时修改文件，直接传项目根目录调用 codex_create_session(cwd=<当前项目根>, name="<简洁任务概要>")，不要额外创建 git worktree 或 *-wt 目录；name 为必填项，请填写可读的任务概要（如 "排查游戏内存占用"）以便在 Codex Desktop 侧边栏区分。
+3. 每次派发清晰子任务调用 codex_ask，并在指令末尾要求 Codex 总结改动文件、验证结果与风险点。
+4. 长任务续航：若 codex_ask / codex_wait_reply 返回 status="watching"，代表后台原生 fs.watch 仍在运行，直接用返回的 watch_id 再次调用 codex_wait_reply 接力续等，严禁自行轮询或 sleep。
 
-二、多分支并发编排（无需降级到外部命令行）：
-1. 如需为独立 git worktree 建干净新会话，直接调用 codex_create_session(cwd=<worktree>, project_cwd=<Desktop项目根，可省略自动反查>, name="DEV: <分支名>") 创建持久化 thread_id（默认通过官方 app-server 以 source=vscode 创建，自动归入 Desktop 对应项目分组并授权独立 worktree 可写，同时自动标记走 exec_resume 独立进程并发驱动）。
+二、多分支真并发编排（仅在确需多路并行改代码避免工作区冲突时创建 worktree）：
+1. 为独立 git worktree 建干净新会话时，调用 codex_create_session(cwd=<worktree>, project_cwd=<主仓库根，可省略自动反查>, name="DEV: <任务概要或分支名>")：
+   - 必须保持 desktop_visible=true（默认值），严禁传 desktop_visible=false 或私自降级执行 codex exec，否则会话为 source=exec，在 Codex Desktop 中将完全不可见；
+   - 默认自动通过 git worktree 反查主仓库并匹配 Codex Desktop 已注册项目分组（兼容新版 SQLite 与旧版 JSON 状态），自动为 worktree 授权可写，切勿把临时 *-wt 目录添加为新项目。
 2. 多路扇出时每次显式传入各自的 thread_id 与 cwd 调用 codex_queue_send（已绑定 defaultThreadId 不会被覆盖），立刻取回各路 watch_id；若对桌面已有会话使用 transport="auto"，遇到 --resume 唤醒失败告警也会自动切到 exec_resume，绝不静默假成功。
 3. 多路扇入时使用 codex_watch_list 一眼盘点全部并发任务状态，并用 codex_wait_reply(watch_id) 接力回收结果与独立验收。`;
 
@@ -52,13 +55,13 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
     {
       title: '创建 Codex Desktop 可见的持久化会话',
       description:
-        '在指定工作目录（如独立 git worktree）创建全新的持久化 Codex 会话并返回 thread_id、rolloutFile 与桌面可见性提示。传入 project_cwd（或开启默认 auto_detect_project_cwd 通过 git worktree 自动反查 Desktop 已注册项目根）时，会话会直接归入该 Desktop 项目分组并自动为 cwd 授权可写，兼顾桌面直接围观与多分支物理隔离。',
+        '在指定工作目录创建全新的持久化 Codex 会话并返回 thread_id、rolloutFile 与桌面可见性提示。单线开发请直接传项目根目录（无需创建额外 worktree）；多分支并行改代码传入独立 git worktree 时，默认保持 desktop_visible=true（source=vscode，切勿改为 false 导致在 Codex Desktop 隐身），并通过 project_cwd 或默认 auto_detect_project_cwd 自动归入主仓库对应的 Desktop 项目分组并授权 worktree 可写。',
       inputSchema: {
-        cwd: z.string().min(1).describe('实际施工的工作目录（如独立 git worktree 路径）'),
+        cwd: z.string().min(1).describe('实际施工的工作目录（单线开发直接传项目根目录；多分支并发时传独立 git worktree 路径）'),
         project_cwd: z
           .string()
           .optional()
-          .describe('可选：Codex Desktop 左侧已添加的项目根目录；不传时默认自动通过 git worktree 主仓库反查匹配'),
+          .describe('可选：Codex Desktop 左侧已添加的主项目根目录；不传时默认自动通过 git worktree 主仓库反查匹配'),
         auto_detect_project_cwd: z
           .boolean()
           .optional()
@@ -67,13 +70,16 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
         writable_roots: z.array(z.string()).optional().describe('可选：额外授权可写的目录路径列表'),
         name: z
           .string()
-          .optional()
-          .describe('可选会话标题（推荐传分支/任务名，如 "DEV: dev_opt_ops_hygiene"），将直接显示在 Codex Desktop 侧边栏'),
+          .trim()
+          .min(1)
+          .describe(
+            '必填：会话标题（简洁的任务概要或分支名，如 "排查游戏内存增长" / "DEV: dev_opt_ops_hygiene"），将直接显示在 Codex Desktop 侧边栏，避免显示默认初始化提示',
+          ),
         desktop_visible: z
           .boolean()
           .optional()
           .default(true)
-          .describe('是否通过官方 app-server 以 source=vscode 创建使其在 Codex Desktop 可见（默认 true）'),
+          .describe('是否通过官方 app-server 以 source=vscode 创建使其在 Codex Desktop 可见（默认 true；设为 false 会以 source=exec 创建并在 Desktop 侧边栏隐藏）'),
         init_prompt: z.string().optional().describe('可选初始化提示词（默认发送简短握手消息）'),
         sandbox: SandboxEnum.optional().describe('沙箱权限策略：read-only / workspace-write / danger-full-access'),
         model: z.string().optional().describe('可选指定模型名称'),

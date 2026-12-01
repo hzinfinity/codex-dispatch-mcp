@@ -7,7 +7,58 @@ import type { CreateSessionOptions, CreateSessionResult } from './types.js';
 
 const DEFAULT_INIT_PROMPT = 'Session initialized. Reply with READY only.';
 const DEFAULT_CREATE_TIMEOUT_SEC = 90;
+const DEFAULT_RENAME_TIMEOUT_SEC = 15;
 const MAX_STDERR_TAIL = 4096;
+const DEFAULT_TITLE_MAX_LEN = 40;
+
+/**
+ * 判断文本是否属于无意义的默认握手句，避免被错误提炼为会话标题
+ */
+function isGenericHandshakeText(text: string): boolean {
+  const normalized = text.trim().toLowerCase();
+  if (!normalized || normalized === 'ready' || normalized === 'ok' || normalized === 'ping') {
+    return true;
+  }
+  return (
+    normalized === DEFAULT_INIT_PROMPT.toLowerCase() ||
+    normalized.startsWith('session initialized.') ||
+    normalized.startsWith('任务初始化：')
+  );
+}
+
+/**
+ * 从提示词或首条真实任务中提炼简洁的 Codex Desktop 侧边栏标题
+ */
+export function deriveSessionTitle(rawText?: string, maxLen = DEFAULT_TITLE_MAX_LEN): string | undefined {
+  if (!rawText) {
+    return undefined;
+  }
+  const firstMeaningfulLine =
+    rawText
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*(?:#+|[>*+-]|\d+[.)、])\s*/u, '').trim())
+      .find((line) => line.length > 0) ?? '';
+  const collapsed = firstMeaningfulLine.replace(/\s+/g, ' ').trim();
+  if (!collapsed || isGenericHandshakeText(collapsed)) {
+    return undefined;
+  }
+  const chars = Array.from(collapsed);
+  if (chars.length <= maxLen) {
+    return collapsed;
+  }
+  return `${chars.slice(0, maxLen).join('').trimEnd()}…`;
+}
+
+/**
+ * 生成会话初始化握手提示词：已有任务标题时将其写入首条消息，避免 Desktop 预览仅显示英文样板句
+ */
+export function buildDefaultInitPrompt(sessionName?: string): string {
+  const trimmed = sessionName?.trim();
+  if (trimmed) {
+    return `任务初始化：${trimmed}。请仅回复 READY。`;
+  }
+  return DEFAULT_INIT_PROMPT;
+}
 
 function appendTail(current: string, chunk: string): string {
   const combined = current + chunk;
@@ -123,8 +174,10 @@ export async function createDesktopVisibleSession(
     }
   }
 
-  const initPrompt = options.initPrompt?.trim() || DEFAULT_INIT_PROMPT;
-  const sessionName = options.name?.trim() || undefined;
+  const explicitName = options.name?.trim() || undefined;
+  const customInitPrompt = options.initPrompt?.trim() || undefined;
+  const sessionName = explicitName || deriveSessionTitle(customInitPrompt);
+  const initPrompt = customInitPrompt || buildDefaultInitPrompt(sessionName);
   const timeoutSec = options.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : DEFAULT_CREATE_TIMEOUT_SEC;
 
   return new Promise<CreateSessionResult>((resolve, reject) => {
@@ -393,6 +446,172 @@ export async function createDesktopVisibleSession(
     });
 
     // 发送 initialize 请求，以 codex_vscode 身份创建原生 Desktop 可见会话
+    sendRpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        clientInfo: {
+          name: 'codex_vscode',
+          title: 'Codex Desktop',
+          version: '0.172.0',
+        },
+        capabilities: {
+          experimentalApi: true,
+        },
+      },
+    });
+  });
+}
+
+/**
+ * 通过官方 `codex app-server --stdio` 为已有会话补设标题（`thread/name/set`，不触发模型推理）
+ */
+export async function setCodexThreadName(
+  threadId: string,
+  name: string,
+  options?: {
+    cwd?: string;
+    customCodexBin?: string;
+    timeoutSec?: number;
+  },
+): Promise<void> {
+  const trimmedThreadId = threadId.trim();
+  const trimmedName = name.trim();
+  if (!trimmedThreadId || !trimmedName) {
+    return;
+  }
+
+  const resolvedBin = resolveCodexCommand(options?.customCodexBin);
+  const timeoutSec =
+    options?.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : DEFAULT_RENAME_TIMEOUT_SEC;
+  const spawnCwd =
+    options?.cwd?.trim() && fs.existsSync(options.cwd.trim()) ? path.resolve(options.cwd.trim()) : undefined;
+
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(resolvedBin.command, [...resolvedBin.prefixArgs, 'app-server', '--stdio'], {
+      cwd: spawnCwd,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+
+    let lineBuf = '';
+    let stderrTail = '';
+    let settled = false;
+
+    const sendRpc = (payload: Record<string, unknown>) => {
+      if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        return;
+      }
+      child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+    };
+
+    const cleanupAndFinish = (fn: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        }
+      } catch {
+        // 忽略关闭 stdin 异常
+      }
+      if (child.pid) {
+        void killProcessTree(child.pid).finally(fn);
+      } else {
+        fn();
+      }
+    };
+
+    const fail = (message: string) => {
+      cleanupAndFinish(() => reject(new Error(message)));
+    };
+
+    const timer = setTimeout(() => {
+      fail(`通过 app-server 设置会话标题超时（超过 ${timeoutSec} 秒）。`);
+    }, timeoutSec * 1000);
+    timer.unref?.();
+
+    const handleMessage = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) {
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const id = msg.id;
+      const errObj = msg.error && typeof msg.error === 'object' ? (msg.error as Record<string, unknown>) : undefined;
+
+      if (id === 1) {
+        if (errObj) {
+          fail(`app-server initialize 失败：${String(errObj.message ?? JSON.stringify(errObj))}`);
+          return;
+        }
+        sendRpc({ jsonrpc: '2.0', method: 'initialized' });
+        sendRpc({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'thread/name/set',
+          params: { threadId: trimmedThreadId, name: trimmedName },
+        });
+        return;
+      }
+
+      if (id === 2) {
+        if (errObj) {
+          fail(`app-server thread/name/set 失败：${String(errObj.message ?? JSON.stringify(errObj))}`);
+          return;
+        }
+        cleanupAndFinish(() => resolve());
+      }
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      lineBuf += chunk;
+      let idx = lineBuf.indexOf('\n');
+      while (idx !== -1) {
+        handleMessage(lineBuf.slice(0, idx));
+        lineBuf = lineBuf.slice(idx + 1);
+        idx = lineBuf.indexOf('\n');
+      }
+    });
+
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderrTail = appendTail(stderrTail, chunk);
+    });
+
+    child.stdin?.on('error', () => {});
+
+    child.once('error', (err) => {
+      fail(`启动 codex app-server 设置标题失败：${err.message}`);
+    });
+
+    child.once('close', (code) => {
+      if (settled) {
+        return;
+      }
+      if (lineBuf.trim()) {
+        handleMessage(lineBuf);
+      }
+      if (!settled) {
+        const detail = stderrTail.trim() || `退出码 ${code}`;
+        fail(`codex app-server 在设置标题完成前意外退出：${detail}`);
+      }
+    });
+
     sendRpc({
       jsonrpc: '2.0',
       id: 1,

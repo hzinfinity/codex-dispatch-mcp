@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createDesktopVisibleSession } from './codex-app-server.js';
+import { createDesktopVisibleSession, deriveSessionTitle, setCodexThreadName } from './codex-app-server.js';
 import { createCodexSession, startExecResume } from './codex-exec-bridge.js';
 import { enqueueCodexMessage } from './codex-queue.js';
 import { watchRolloutCompletion } from './rollout-watcher.js';
@@ -40,11 +40,14 @@ export type SessionCreatorFn = (
   customCodexBin?: string,
 ) => Promise<CreateSessionResult>;
 export type ExecResumeStarterFn = (options: ExecResumeOptions, customCodexBin?: string) => ExecResumeHandle;
+export type ThreadNamerFn = (threadId: string, name: string, cwd?: string) => Promise<void>;
 
 interface SessionRuntimeMeta {
   preferredTransport?: 'queue' | 'exec_resume';
   cwd?: string;
   writableRoots?: string[];
+  /** 标记由本 MCP 创建但尚未命名的会话，待首条真实任务派发时自动补设标题 */
+  autoNamePending?: boolean;
 }
 
 /**
@@ -206,6 +209,7 @@ export class SessionBridgeManager {
     sessionsDir: string,
     customCodexBin?: string,
   ) => Promise<CreateSessionResult>;
+  private readonly effectiveThreadNamer: ThreadNamerFn;
 
   constructor(
     private readonly config: BridgeConfig,
@@ -213,11 +217,19 @@ export class SessionBridgeManager {
     private readonly watcherFn: RolloutWatcherFn = watchRolloutCompletion,
     sessionCreator?: SessionCreatorFn,
     private readonly execResumeStarter: ExecResumeStarterFn = startExecResume,
+    threadNamer?: ThreadNamerFn,
   ) {
     this.effectiveCreator =
       sessionCreator ??
       ((options, sessionsDir, customCodexBin) =>
         defaultSessionCreator(options, sessionsDir, customCodexBin, this.config.defaultProjectCwd));
+    this.effectiveThreadNamer =
+      threadNamer ??
+      ((threadId, name, cwd) =>
+        setCodexThreadName(threadId, name, {
+          cwd,
+          customCodexBin: this.config.codexBin,
+        }));
   }
 
   /**
@@ -258,6 +270,7 @@ export class SessionBridgeManager {
       preferredTransport: 'exec_resume',
       cwd: created.cwd,
       ...(created.writableRoots?.length ? { writableRoots: created.writableRoots } : {}),
+      autoNamePending: !created.name,
     });
 
     let bound = false;
@@ -346,6 +359,21 @@ export class SessionBridgeManager {
     const effectiveWritableRoots = this.mergeWritableRoots(cachedMeta?.writableRoots, input.writableRoots);
     if (effectiveCwd && !cachedMeta?.cwd) {
       this.mergeSessionMeta(sessionInfo.threadId, { cwd: effectiveCwd });
+    }
+
+    // 兜底自动命名：若本 MCP 创建会话时未设置标题，则在首条真实任务到达时自动提炼任务概要补设侧边栏标题（异步不阻塞派单）
+    if (cachedMeta?.autoNamePending && !sessionInfo.name) {
+      const derivedTitle = deriveSessionTitle(input.message);
+      this.mergeSessionMeta(sessionInfo.threadId, { autoNamePending: false });
+      if (derivedTitle) {
+        void this.effectiveThreadNamer(sessionInfo.threadId, derivedTitle, effectiveCwd).catch((err) => {
+          console.error(
+            `[codex-dispatch-mcp] 自动补设会话 ${sessionInfo.threadId} 标题失败（忽略并继续）：${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
+      }
     }
 
     const requestedTransport = input.transport ?? this.config.defaultTransport;
