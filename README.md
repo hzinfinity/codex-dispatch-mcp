@@ -22,36 +22,39 @@
 
 ---
 
-## 二、核心特性（v0.8.0）
+## 二、核心特性（v0.8.1）
 
-1. **双侧自动归档收口（`codex_archive_session`）**：
+1. **官方 `project/list` 零 SQLite 归组 + 会话标题三层防丢（v0.8.1 新增）**：
+   - `codex_create_session` 复用同一 `app-server --stdio` 会话调用官方 `project/list` RPC（支持分页，旧版 CLI 回退只读 `.codex-global-state.json`），彻底零 SQLite 接触且完整适配新版 Codex Desktop 项目列表；同时支持增量解析 256KB 超大 `session_meta` 与 macOS 符号链接路径归一化。
+   - 强制填写可读任务概要 `name`，默认握手句自动嵌入任务标题避免侧边栏显示英文样板句，未命名自建会话首次派单时异步通过 `thread/name/set` 自动补设标题；`createDesktopVisibleSession` / `setCodexThreadName` 统一透传 `CODEX_HOME`。
+2. **双侧自动归档收口（`codex_archive_session`）**：
    - 基于官方 `codex app-server --stdio` 的 `thread/archive` / `thread/unarchive` JSON-RPC 归档或恢复会话（不触碰 SQLite），归档前自动清理本 MCP 内的活跃 `fs.watch` 与子进程句柄并解绑默认会话，遇到 Windows 瞬态文件锁自动退避重试；可配合 Antigravity `ConversationService` 实现双侧自动归档。
-2. **100% 静默协作 + 物理桌面独占串行锁（`exclusive_desktop`）**：
+3. **100% 静默协作 + 物理桌面独占串行锁（`exclusive_desktop`）**：
    - 推荐配置 `CODEX_MCP_DEFAULT_TRANSPORT=exec_resume` 走独立 CLI 进程静默驱动（不抢桌面窗口焦点，且避开缺少 MSIX 运行时环境的独立后台 `app-server-daemon`）。
    - 对于需要通过 Windows Computer Use（`mcp__cua_repl`）操控鼠标/键盘的任务，可在 `codex_ask` / `codex_queue_send` 中设置 `exclusive_desktop: true`——MCP 自动按 FIFO 队列串行调度防止多会话抢占键鼠，同时普通代码/外部浏览器任务继续无感并发。
    - **外部浏览器自动化**：由于 `exec_resume` 无桌面客户端内置浏览器访问宿主（`iab`），涉及网页操作时请在指令中引导 Codex 使用外部浏览器（如本机 Chrome CDP `http://127.0.0.1:9222` / `cdp-desktop`、Playwright 或 `agent-browser`）。
-3. **彻底消除 `codex queue --resume` 静默假成功**：
+4. **彻底消除 `codex queue --resume` 静默假成功**：
    - 自动检测 CLI 返回的 `--resume` 唤醒失败告警（`resumeWarning`），防止退出码 0 掩盖“入队无人消费”。
    - 默认 `transport="auto"`：桌面已有会话优先走 `codex queue`，若检测到唤醒失败告警**自动无感切换为 `codex exec resume` 独立进程驱动**（也可开启 `strict_resume=true` 严格拦截报错）。
-4. **自动建槽（`codex_create_session`）+ 并发安全状态隔离**：
+5. **自动建槽（`codex_create_session`）+ 并发安全状态隔离**：
    - 无需手动切去 Codex Desktop 点新建；支持为每个独立 `git worktree` 自动创建 1:1 干净持久化会话并记住其专属 `cwd`。
    - 并发显式传 `thread_id` 不再覆写 `defaultThreadId`；取消或关闭时同步清理 `exec_resume` 子进程树，零孤儿进程。
-5. **原生操作系统文件事件监听（零轮询、零 `sleep`、不读 SQLite）**：
+6. **原生操作系统文件事件监听（零轮询、零 `sleep`、不读 SQLite）**：
    - 使用 Node.js 原生 `fs.watch`（Windows IOCP / macOS `kqueue` & FSEvents / Linux `inotify`）增量读取 `$CODEX_HOME/sessions/**/rollout-*.jsonl`。
    - 自动处理多 rollout 分片滚动与旧回合滞后 `task_complete` 过滤。
-6. **双入口支持（MCP Tools + Antigravity 后台异步任务唤醒 CLI）**：
+7. **双入口支持（MCP Tools + Antigravity 后台异步任务唤醒 CLI）**：
    - **MCP 模式**（`dist/index.js`）：暴露 10 个 MCP 工具。
    - **CLI 桥接模式**（`dist/cli-watch.js` / `codex-session-watch`）：支持 `--transport <auto|queue|exec_resume>`，配合 Antigravity 后台命令自动唤醒 Gemini。
 
 ---
 
-## 三、最新架构与全生命周期流程图（v0.8.0）
+## 三、最新架构与全生命周期流程图（v0.8.1）
 
-下面展示 v0.8.0 的全生命周期调度流程（建槽归组 → 并发/独占锁分流 → `fs.watch` 45s 窗口接力 → 验收追单 → `codex_archive_session` 双侧归档收口）；完整整体协作架构图与底层细节见 [MCP_REFERENCE.md](./docs/MCP_REFERENCE.md)：
+下面展示 v0.8.1 的全生命周期调度流程（建槽归组 → 并发/独占锁分流 → `fs.watch` 45s 窗口接力 → 验收追单 → `codex_archive_session` 双侧归档收口）；完整整体协作架构图与底层细节见 [MCP_REFERENCE.md](./docs/MCP_REFERENCE.md)：
 
 ```mermaid
 flowchart TD
-    S1["1. 建槽与归组: codex_create_session(cwd, name)"] --> S2["反查 git worktree 与 .codex-global-state.json 匹配 project_cwd 并注入 writable_roots"]
+    S1["1. 建槽与归组: codex_create_session(cwd, name)"] --> S2["反查 git worktree 与 app-server project/list 匹配 project_cwd 并注入 writable_roots"]
     S2 --> S3["codex app-server --stdio 执行 thread/start 与 thread/name/set (Desktop 立即可见)"]
     S3 --> S4["2. 派单前预挂监听: 记录 rollout-*.jsonl 字节偏移并挂起原生 fs.watch"]
 
@@ -116,7 +119,7 @@ pnpm run typecheck && pnpm run build && pnpm test
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `CODEX_HOME` | `~/.codex` | Codex 根目录（据此定位 `sessions/` 下的 rollout JSONL） |
+| `CODEX_HOME` | `~/.codex` | Codex 根目录（定位 `sessions/` 与项目列表，并透传给 `app-server`） |
 | `CODEX_BIN` | 自动探测 | 自定义 `codex` 可执行文件或脚本路径 |
 | `CODEX_MCP_DEFAULT_TIMEOUT_SEC` | `900` | 后台原生监听总超时秒数 |
 | `CODEX_MCP_WAIT_WINDOW_SEC` | `45` | 单次 MCP 工具阻塞等待窗口秒数（防客户端超时） |
@@ -128,7 +131,7 @@ pnpm run typecheck && pnpm run build && pnpm test
 
 ## 六、暴露的 MCP Tools（共 10 个）
 
-1. **`codex_create_session`**：在指定 `cwd`（如 `git worktree`）冷启动创建干净持久化 Codex 会话并返回 `threadId`。
+1. **`codex_create_session`**：在指定 `cwd` 冷启动创建干净持久化 Codex 会话并返回 `threadId`（`name` 必填，通过官方 `project/list` 自动归组 Desktop 项目）。
 2. **`codex_bind`**：绑定、查看或清除（`clear: true`）默认 Codex 会话 `thread_id`。
 3. **`codex_sessions`**：扫描 `$CODEX_HOME/sessions` 列出已有会话（纯文件系统，不读 SQLite）。
 4. **`codex_ask`**：派单并等待回传（支持 `transport`、`strict_resume`、`wait_window_sec`、`exclusive_desktop`）。

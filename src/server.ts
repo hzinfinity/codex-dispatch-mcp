@@ -52,7 +52,7 @@ export function createCodexMcpServer(manager: SessionBridgeManager): McpServer {
   const server = new McpServer(
     {
       name: 'codex-dispatch-mcp',
-      version: '0.8.0',
+      version: '0.8.1',
     },
     {
       instructions: SERVER_INSTRUCTIONS,

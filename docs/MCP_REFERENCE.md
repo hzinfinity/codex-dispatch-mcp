@@ -1,4 +1,4 @@
-# `codex-dispatch-mcp` 技术参考文档（v0.8.0）
+# `codex-dispatch-mcp` 技术参考文档（v0.8.1）
 
 > 面向 **Codex 会话（Thread ID）** 的静默双向通信 MCP Server 与原生文件监听回传桥。支持「单会话极简协作」、「1 主控 → N Subagent → N Codex 多对多并发编排」以及「静默 Windows Computer Use + 外部浏览器协同」。
 
@@ -31,7 +31,7 @@
 flowchart LR
     Master["Antigravity 主控会话"] -->|"invoke_subagent / send_message"| SubA["AGY Subagent a"]
     Master -->|"invoke_subagent / send_message"| SubB["AGY Subagent b"]
-    Master -->|"codex_create_session / codex_watch_list / codex_archive_session"| MCP["codex-dispatch-mcp (v0.8.0 - 10 Tools)"]
+    Master -->|"codex_create_session / codex_watch_list / codex_archive_session"| MCP["codex-dispatch-mcp (v0.8.1 - 10 Tools)"]
     Master -.->|"ConversationService 归档 AGY 会话"| AGYArchive["Antigravity 会话归档"]
 
     SubA -->|"codex_ask / codex_queue_send / codex_wait_reply"| MCP
@@ -52,7 +52,7 @@ flowchart LR
     Store -.->|"共享持久化与项目分组"| Desktop["Codex Desktop 侧边栏"]
 ```
 
-### 2.2 全生命周期调度流程图（v0.8.0）
+### 2.2 全生命周期调度流程图（v0.8.1）
 
 ```mermaid
 flowchart TD
@@ -398,3 +398,4 @@ codex-session-watch --thread <THREAD_ID> --watch-only [选项]
 | `v0.6.1` | 新增 `auto_detect_project_cwd`，自动通过 `git worktree` 主仓库反查匹配 `.codex-global-state.json` 项目 |
 | `v0.7.0` | 确立静默协作主力架构：新增 `exclusive_desktop` FIFO 桌面独占锁、透出锁队列状态、完善外部浏览器与 Computer Use 分工规范 |
 | `v0.8.0` | 新增 `codex_archive_session`（`thread/archive` / `thread/unarchive` JSON-RPC + 自动清理本地监听 + Windows 瞬态锁重试），补齐双侧自动归档收口 |
+| `v0.8.1` | 建槽改用官方 `app-server` `project/list` RPC 自动归组（100% 零 SQLite 接触，旧版 CLI 回退 JSON）；`codex_create_session` 强制填写任务概要 `name`、中文默认握手句及未命名会话首次派单自动补命名；补齐 `CODEX_HOME` 透传、256KB 超大 `session_meta` 解析、macOS 符号链接路径归一化及防误导 worktree 提示 |
