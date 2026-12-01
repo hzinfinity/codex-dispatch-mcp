@@ -56,7 +56,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    S1["1. 建槽与归组: codex_create_session(cwd, name)"] --> S2["反查 git worktree 与 .codex-global-state.json 匹配 project_cwd 并注入 writable_roots"]
+    S1["1. 建槽与归组: codex_create_session(cwd, name)"] --> S2["反查 git worktree 与 app-server project/list 匹配 project_cwd 并注入 writable_roots"]
     S2 --> S3["codex app-server --stdio 执行 thread/start 与 thread/name/set (Desktop 立即可见)"]
     S3 --> S4["2. 派单前预挂监听: 记录 rollout-*.jsonl 字节偏移并挂起原生 fs.watch"]
 
@@ -89,9 +89,10 @@ flowchart TD
    - `requireNewTurn = true` 时自动过滤派单前旧回合滞后写入的 `task_complete` 事件，并在跨天或压缩产生新分片（`_segment.jsonl`）时自动切换跟踪最新分片。
    - 单次 MCP 工具等待窗口默认 45 秒（防客户端超时）；超时后返回 `status: "watching"` 与 `watchId`，后台监听不中断，调用方用 `codex_wait_reply(watch_id)` 接力续等即可。
 
-2. **桌面可见建槽与项目自动归组（`codex app-server --stdio`）**
-   - `codex_create_session`（`desktop_visible=true`）启动 `codex app-server --stdio`，依次执行 `initialize` → `thread/start` → `thread/name/set` → `turn/start`。
-   - 只读解析 `$CODEX_HOME/.codex-global-state.json` 的 `local-projects`，按「`project_cwd` 显式指定 → `cwd` 直接匹配 → `git worktree` 反查主仓库匹配 → `CODEX_MCP_DEFAULT_PROJECT_CWD` 兜底」顺序把会话归入 Codex Desktop 左侧对应项目分组，同时将独立 worktree 目录写入 `writable_roots` 授权可写。
+2. **桌面可见建槽、项目自动归组与标题保障（`codex app-server --stdio`）**
+   - `codex_create_session`（`desktop_visible=true`）启动 `codex app-server --stdio`（透传 `CODEX_HOME`），依次执行 `initialize` → `project/list` → `thread/start` → `thread/name/set` → `turn/start`。
+   - 优先通过官方 `app-server` 的 `project/list` RPC 获取最新 Codex Desktop 项目列表（旧版 CLI 不支持时无缝回退只读 `$CODEX_HOME/.codex-global-state.json`，**100% 零 SQLite 接触**），按「`project_cwd` 显式指定 → `cwd` 直接匹配 → `git worktree` 反查主仓库匹配 → `CODEX_MCP_DEFAULT_PROJECT_CWD` 兜底」顺序把会话归入 Codex Desktop 左侧对应项目分组，同时将独立 worktree 目录写入 `writable_roots` 授权可写；单线开发直接传项目根目录即可，无需创建额外 `*-wt` worktree 目录。
+   - **标题三层保障**：MCP 入口强制填写 `name` 任务概要；未传 `init_prompt` 时自动使用携带标题的中文握手句（`任务初始化：<name>。请仅回复 READY。`）避免侧边栏显示英文样板句；若通过内部 API 创建了未命名会话，首次通过 `codex_ask` / `codex_queue_send` 派发真实任务时自动提炼概要并异步调用 `thread/name/set` 补设标题。
 
 3. **物理桌面独占互斥锁（`exclusive_desktop`）**
    - 锁状态流转：`none`（非独占） / `queued`（排队中） → `held`（持锁执行中） → `released`（已释放）。
@@ -136,7 +137,7 @@ pnpm run typecheck && pnpm run build && pnpm test
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CODEX_HOME` | `~/.codex` | Codex 根目录（用于定位 `sessions/` 与 `.codex-global-state.json`） |
+| `CODEX_HOME` | `~/.codex` | Codex 根目录（定位 `sessions/` 与 Desktop 项目列表，并透传给 `app-server`） |
 | `CODEX_BIN` | 自动探测 | 自定义 `codex` CLI 可执行文件或脚本路径（Windows 默认通过 `where.exe codex` 查找） |
 | `CODEX_MCP_DEFAULT_TIMEOUT_SEC` | `900` | 后台原生文件监听总超时秒数（正整数） |
 | `CODEX_MCP_WAIT_WINDOW_SEC` | `45` | 单次 MCP 调用阻塞等待窗口秒数（正整数） |
@@ -153,13 +154,13 @@ pnpm run typecheck && pnpm run build && pnpm test
 
 | 参数名 | 类型 | 默认值 / 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `cwd` | `string` | **必填**（非空） | 实际施工的工作目录（如独立 `git worktree` 或项目目录） |
-| `project_cwd` | `string` | 可选 | Codex Desktop 左侧已添加的项目根目录，用于精确归组 |
+| `cwd` | `string` | **必填**（非空） | 实际施工的工作目录（单线开发直接传项目根目录；多分支并发时传独立 `git worktree` 路径） |
+| `project_cwd` | `string` | 可选 | Codex Desktop 左侧已添加的主项目根目录，用于精确归组 |
 | `auto_detect_project_cwd` | `boolean` | `true` | 未传 `project_cwd` 时是否自动通过 `git worktree` 反查 Desktop 项目根 |
 | `writable_roots` | `string[]` | 可选 | 额外授权可写的目录路径列表 |
-| `name` | `string` | 可选 | 会话标题（如 `"DEV: feature-x"`），直接显示在 Codex Desktop 侧边栏 |
-| `desktop_visible` | `boolean` | `true` | 是否通过 `app-server --stdio` 以 `source=vscode` 创建使其在 Desktop 可见 |
-| `init_prompt` | `string` | 可选 | 初始化握手提示词（默认发送简短就绪握手） |
+| `name` | `string` | **必填**（非空） | 会话标题（简洁的任务概要或分支名，如 `"排查游戏内存增长"` / `"DEV: feature-x"`），直接显示在 Codex Desktop 侧边栏 |
+| `desktop_visible` | `boolean` | `true` | 是否通过 `app-server --stdio` 以 `source=vscode` 创建使其在 Desktop 可见（设为 `false` 会在 Desktop 侧边栏隐藏） |
+| `init_prompt` | `string` | 可选 | 初始化握手提示词（默认发送含任务标题的简短就绪握手） |
 | `sandbox` | `enum` | 可选 | 沙箱策略：`read-only` / `workspace-write` / `danger-full-access` |
 | `model` | `string` | 可选 | 指定模型名称 |
 | `profile` | `string` | 可选 | Codex 配置 profile（仅 `desktop_visible=false` 时生效） |

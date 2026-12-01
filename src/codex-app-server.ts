@@ -2,7 +2,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { killProcessTree, resolveCodexCommand } from './codex-binary.js';
-import { buildDesktopVisibilityHint, detectDesktopProjectRoot, locateRolloutFile } from './session-locator.js';
+import {
+  buildDesktopVisibilityHint,
+  detectDesktopProjectRoot,
+  locateRolloutFile,
+  type DesktopLocalProject,
+} from './session-locator.js';
 import type { ArchiveSessionOptions, CreateSessionOptions, CreateSessionResult } from './types.js';
 
 const DEFAULT_INIT_PROMPT = 'Session initialized. Reply with READY only.';
@@ -10,6 +15,8 @@ const DEFAULT_CREATE_TIMEOUT_SEC = 90;
 const DEFAULT_RENAME_TIMEOUT_SEC = 15;
 const DEFAULT_ARCHIVE_TIMEOUT_SEC = 30;
 const MAX_ARCHIVE_ATTEMPTS = 3;
+const PROJECT_LIST_SOFT_TIMEOUT_MS = 1000;
+const MAX_PROJECT_LIST_PAGES = 5;
 const MAX_STDERR_TAIL = 4096;
 const DEFAULT_TITLE_MAX_LEN = 40;
 
@@ -134,8 +141,57 @@ function extractAgentMessageFromItem(item: unknown): string | undefined {
 }
 
 /**
+ * 解析官方 `codex app-server` 的 `project/list` JSON-RPC 响应为统一项目列表
+ */
+export function parseRpcProjectList(result: unknown): { projects: DesktopLocalProject[]; nextCursor?: string } {
+  if (!result || typeof result !== 'object') {
+    return { projects: [] };
+  }
+  const obj = result as Record<string, unknown>;
+  const data = Array.isArray(obj.data) ? obj.data : [];
+  const projects: DesktopLocalProject[] = [];
+
+  for (const item of data) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const proj = item as Record<string, unknown>;
+    const id = typeof proj.id === 'string' && proj.id.trim() ? proj.id.trim() : '';
+    const name = typeof proj.name === 'string' && proj.name.trim() ? proj.name.trim() : '已配置项目';
+    const rootPaths: string[] = [];
+
+    if (Array.isArray(proj.roots)) {
+      for (const root of proj.roots) {
+        if (typeof root === 'string' && root.trim()) {
+          rootPaths.push(root.trim());
+        } else if (root && typeof root === 'object' && typeof (root as Record<string, unknown>).path === 'string') {
+          const p = ((root as Record<string, unknown>).path as string).trim();
+          if (p) {
+            rootPaths.push(p);
+          }
+        }
+      }
+    } else if (Array.isArray(proj.rootPaths)) {
+      for (const root of proj.rootPaths) {
+        if (typeof root === 'string' && root.trim()) {
+          rootPaths.push(root.trim());
+        }
+      }
+    }
+
+    if (id && rootPaths.length > 0) {
+      projects.push({ id, name, rootPaths });
+    }
+  }
+
+  const nextCursor = typeof obj.nextCursor === 'string' && obj.nextCursor.trim() ? obj.nextCursor.trim() : undefined;
+  return { projects, nextCursor };
+}
+
+/**
  * 通过官方 `codex app-server --stdio` 协议创建 `source=vscode`（Codex Desktop 默认列表原生可见）的持久化会话，
- * 支持传入 `projectCwd`（精确匹配 Desktop 左侧项目根）与 `writableRoots`（自动授权独立 worktree 可写）。
+ * 优先复用同一 `app-server` 会话调用官方 `project/list` RPC 反查 Desktop 项目分组（零 SQLite 接触），
+ * 并在不传 `project_cwd` 时自动归组且为独立 worktree 授权可写。
  */
 export async function createDesktopVisibleSession(
   options: CreateSessionOptions,
@@ -149,25 +205,23 @@ export async function createDesktopVisibleSession(
   }
 
   const codexHome = path.dirname(sessionsDir);
-  let sessionCwd = worktreeCwd;
-  let projectCwdAutoDetected = false;
-
+  let explicitProjectCwd: string | undefined;
   if (options.projectCwd?.trim()) {
     const resolvedProjectCwd = path.resolve(options.projectCwd.trim());
     if (!fs.existsSync(resolvedProjectCwd) || !fs.statSync(resolvedProjectCwd).isDirectory()) {
       throw new Error(`project_cwd 不存在或不是有效文件夹：${resolvedProjectCwd}`);
     }
-    sessionCwd = resolvedProjectCwd;
-  } else if (options.autoDetectProjectCwd !== false) {
-    const detected = detectDesktopProjectRoot(codexHome, worktreeCwd, defaultProjectCwd);
-    if (detected.projectCwd) {
-      sessionCwd = detected.projectCwd;
-      projectCwdAutoDetected = true;
-    }
+    explicitProjectCwd = resolvedProjectCwd;
   }
 
+  let sessionCwd = explicitProjectCwd ?? worktreeCwd;
+  let projectCwdAutoDetected = false;
+  let writableRoots: string[] = [];
+
+  // 预先校验显式传入的 writable_roots（若提前有非法路径可立即报错，避免启动无用子进程）
   const sandbox = options.sandbox ?? 'workspace-write';
-  const writableRoots = resolveWritableRoots(worktreeCwd, sessionCwd, options.writableRoots);
+  writableRoots = resolveWritableRoots(worktreeCwd, sessionCwd, options.writableRoots);
+
   const resolvedBin = resolveCodexCommand(customCodexBin);
   const args: string[] = ['app-server', '--stdio'];
   if (options.configOverrides?.length) {
@@ -185,6 +239,7 @@ export async function createDesktopVisibleSession(
   return new Promise<CreateSessionResult>((resolve, reject) => {
     const child = spawn(resolvedBin.command, [...resolvedBin.prefixArgs, ...args], {
       cwd: sessionCwd,
+      env: { ...process.env, CODEX_HOME: codexHome },
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -197,6 +252,18 @@ export async function createDesktopVisibleSession(
     let threadPath: string | undefined;
     let initialReply: string | undefined;
     let settled = false;
+    let threadStartSent = false;
+    let projectListPageCount = 0;
+    let currentProjectListReqId = 10;
+    let projectListTimer: NodeJS.Timeout | undefined;
+    const rpcProjects: DesktopLocalProject[] = [];
+
+    const clearProjectListTimer = () => {
+      if (projectListTimer) {
+        clearTimeout(projectListTimer);
+        projectListTimer = undefined;
+      }
+    };
 
     const sendRpc = (payload: Record<string, unknown>) => {
       if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
@@ -211,6 +278,7 @@ export async function createDesktopVisibleSession(
       }
       settled = true;
       clearTimeout(timer);
+      clearProjectListTimer();
       try {
         if (child.stdin && !child.stdin.destroyed) {
           child.stdin.end();
@@ -233,6 +301,72 @@ export async function createDesktopVisibleSession(
       fail(`通过 app-server 创建 Desktop 可见会话超时（超过 ${timeoutSec} 秒）。`);
     }, timeoutSec * 1000);
     timer.unref?.();
+
+    const sendThreadStart = () => {
+      if (threadStartSent || settled) {
+        return;
+      }
+      threadStartSent = true;
+      clearProjectListTimer();
+
+      const projectsForLookup = rpcProjects.length > 0 ? rpcProjects : undefined;
+      if (!explicitProjectCwd && options.autoDetectProjectCwd !== false) {
+        const detected = detectDesktopProjectRoot(codexHome, worktreeCwd, defaultProjectCwd, projectsForLookup);
+        if (detected.projectCwd) {
+          sessionCwd = detected.projectCwd;
+          projectCwdAutoDetected = true;
+        }
+      }
+
+      try {
+        writableRoots = resolveWritableRoots(worktreeCwd, sessionCwd, options.writableRoots);
+      } catch (err) {
+        fail(err instanceof Error ? err.message : String(err));
+        return;
+      }
+
+      const threadStartParams: Record<string, unknown> = {
+        cwd: sessionCwd,
+        ephemeral: false,
+        sandbox,
+        ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+      };
+      if (writableRoots.length > 0 && sandbox === 'workspace-write') {
+        threadStartParams.config = {
+          sandbox_workspace_write: {
+            writable_roots: writableRoots,
+          },
+        };
+      }
+
+      sendRpc({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'thread/start',
+        params: threadStartParams,
+      });
+    };
+
+    const requestProjectListPage = (cursor?: string) => {
+      if (threadStartSent || settled) {
+        return;
+      }
+      projectListPageCount += 1;
+      currentProjectListReqId = 10 + projectListPageCount - 1;
+      clearProjectListTimer();
+      projectListTimer = setTimeout(() => {
+        // 旧版 CLI 或不响应 project/list 的场景软超时后立即回退 .codex-global-state.json 继续建槽
+        sendThreadStart();
+      }, PROJECT_LIST_SOFT_TIMEOUT_MS);
+      projectListTimer.unref?.();
+
+      sendRpc({
+        jsonrpc: '2.0',
+        id: currentProjectListReqId,
+        method: 'project/list',
+        params: cursor ? { cursor } : {},
+      });
+    };
 
     const startInitialTurn = () => {
       if (!threadId) {
@@ -279,27 +413,24 @@ export async function createDesktopVisibleSession(
           return;
         }
         sendRpc({ jsonrpc: '2.0', method: 'initialized' });
+        // 先尝试通过官方 project/list RPC 获取最新桌面项目分组（失败或旧版 CLI 不支持时无缝回退 JSON）
+        requestProjectListPage();
+        return;
+      }
 
-        const threadStartParams: Record<string, unknown> = {
-          cwd: sessionCwd,
-          ephemeral: false,
-          sandbox,
-          ...(options.model?.trim() ? { model: options.model.trim() } : {}),
-        };
-        if (writableRoots.length > 0 && sandbox === 'workspace-write') {
-          threadStartParams.config = {
-            sandbox_workspace_write: {
-              writable_roots: writableRoots,
-            },
-          };
+      if (typeof id === 'number' && id === currentProjectListReqId && !threadStartSent) {
+        clearProjectListTimer();
+        if (!errObj) {
+          const parsed = parseRpcProjectList(msg.result);
+          if (parsed.projects.length > 0) {
+            rpcProjects.push(...parsed.projects);
+          }
+          if (parsed.nextCursor && projectListPageCount < MAX_PROJECT_LIST_PAGES) {
+            requestProjectListPage(parsed.nextCursor);
+            return;
+          }
         }
-
-        sendRpc({
-          jsonrpc: '2.0',
-          id: 2,
-          method: 'thread/start',
-          params: threadStartParams,
-        });
+        sendThreadStart();
         return;
       }
 
@@ -393,6 +524,7 @@ export async function createDesktopVisibleSession(
             }
           }
 
+          const projectsForHint = rpcProjects.length > 0 ? rpcProjects : undefined;
           resolve({
             threadId: resolvedThreadId,
             ...(sessionName ? { name: sessionName } : {}),
@@ -404,7 +536,7 @@ export async function createDesktopVisibleSession(
             initialReply,
             source: 'vscode',
             desktopVisible: true,
-            desktopVisibilityHint: buildDesktopVisibilityHint(codexHome, sessionCwd),
+            desktopVisibilityHint: buildDesktopVisibilityHint(codexHome, sessionCwd, projectsForHint),
             preferredTransport: 'exec_resume',
             bound: false,
           });
@@ -474,6 +606,7 @@ export async function setCodexThreadName(
   name: string,
   options?: {
     cwd?: string;
+    codexHome?: string;
     customCodexBin?: string;
     timeoutSec?: number;
   },
@@ -489,10 +622,12 @@ export async function setCodexThreadName(
     options?.timeoutSec && options.timeoutSec > 0 ? options.timeoutSec : DEFAULT_RENAME_TIMEOUT_SEC;
   const spawnCwd =
     options?.cwd?.trim() && fs.existsSync(options.cwd.trim()) ? path.resolve(options.cwd.trim()) : undefined;
+  const resolvedCodexHome = options?.codexHome?.trim() ? path.resolve(options.codexHome.trim()) : undefined;
 
   return new Promise<void>((resolve, reject) => {
     const child = spawn(resolvedBin.command, [...resolvedBin.prefixArgs, 'app-server', '--stdio'], {
       cwd: spawnCwd,
+      ...(resolvedCodexHome ? { env: { ...process.env, CODEX_HOME: resolvedCodexHome } } : {}),
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],

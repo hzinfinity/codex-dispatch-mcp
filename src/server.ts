@@ -17,7 +17,7 @@ const SERVER_INSTRUCTIONS = `使用本 MCP 与 Codex 会话协同开发（同时
 二、多分支真并发编排（仅在确需多路并行改代码避免工作区冲突时创建 worktree）：
 1. 为独立 git worktree 建干净新会话时，调用 codex_create_session(cwd=<worktree>, project_cwd=<主仓库根，可省略自动反查>, name="DEV: <任务概要或分支名>")：
    - 必须保持 desktop_visible=true（默认值），严禁传 desktop_visible=false 或私自降级执行 codex exec，否则会话为 source=exec，在 Codex Desktop 中将完全不可见；
-   - 默认自动通过 git worktree 反查主仓库并匹配 Codex Desktop 已注册项目分组（兼容新版 SQLite 与旧版 JSON 状态），自动为 worktree 授权可写，切勿把临时 *-wt 目录添加为新项目。
+   - 默认自动通过 git worktree 反查主仓库，并优先调用官方 app-server project/list RPC 匹配 Codex Desktop 已注册项目分组（旧版 CLI 回退只读 .codex-global-state.json，全程零 SQLite 接触），自动为 worktree 授权可写，切勿把临时 *-wt 目录添加为新项目。
 2. 多路扇出时每次显式传入各自的 thread_id 与 cwd 调用 codex_queue_send（已绑定 defaultThreadId 不会被覆盖），立刻取回各路 watch_id；若对桌面已有会话使用 transport="auto"，遇到 --resume 唤醒失败告警也会自动切到 exec_resume，绝不静默假成功。
 3. 多路扇入时使用 codex_watch_list 一眼盘点全部并发任务状态，并用 codex_wait_reply(watch_id) 接力回收结果与独立验收。
 

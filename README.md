@@ -14,7 +14,7 @@
 ### 2. 多分支 / 多 worktree 并发编排（全程走 MCP，且在 Codex Desktop 项目分组原生可见）
 在任意 Antigravity 会话中直接让主控 Agent：
 1. 调用 **`codex_create_session(cwd=<worktree>, name="DEV: <分支名>")`** 自动创建多个干净的持久化 `thread_id`：
-   - 未传 `project_cwd` 时，自动通过 `git worktree` 主仓库反查 + 只读 `$CODEX_HOME/.codex-global-state.sqlite` / `state_*.sqlite`（兼容旧版 `.codex-global-state.json`）命中 Codex Desktop 左侧已注册项目分组（也可显式传 `project_cwd` 或配置 `CODEX_MCP_DEFAULT_PROJECT_CWD`），会话直接归组在 Desktop 左侧；
+   - 未传 `project_cwd` 时，自动通过 `git worktree` 主仓库反查 + 官方 `app-server` `project/list` RPC（旧版 CLI 自动回退只读 `$CODEX_HOME/.codex-global-state.json`，100% 零 SQLite 接触）命中 Codex Desktop 左侧已注册项目分组（也可显式传 `project_cwd` 或配置 `CODEX_MCP_DEFAULT_PROJECT_CWD`），会话直接归组在 Desktop 左侧；
    - 单线协作请直接传当前项目根目录，无需创建额外 `git worktree` / `*-wt` 目录；多分支并发时请保持默认 `desktop_visible=true`（`source=vscode`），避免传 `desktop_visible=false` 导致会话在 Desktop 侧边栏隐身；
    - `cwd`（独立 worktree）会自动注入 `writable_roots` 授权并锁定后续派单的工作目录，保证多分支物理隔离；
 2. 并行调用 **`codex_queue_send(thread_id, cwd, message)`** 扇出派单，立刻取回各路 `watch_id`（显式传 `thread_id` 绝不覆盖已绑定的 `defaultThreadId`）；

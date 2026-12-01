@@ -272,6 +272,7 @@ export class SessionBridgeManager {
       ((threadId, name, cwd) =>
         setCodexThreadName(threadId, name, {
           cwd,
+          codexHome: this.config.codexHome,
           customCodexBin: this.config.codexBin,
         }));
   }
